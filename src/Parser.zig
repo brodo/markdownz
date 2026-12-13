@@ -34,6 +34,13 @@ pub const Node = union(enum) {
     ///
     /// :::
     container: void,
+    /// A link reference definition on one line: `[label]: destination "title"`. Its slices are
+    /// as written, escapes and all; `title` is empty where it has none.
+    link_definition: struct {
+        label: []const u8,
+        url: []const u8,
+        title: []const u8,
+    },
 
     pub const Element = struct {
         text: []Section,
@@ -788,6 +795,56 @@ test "pipe text without a delimiter row is not a table" {
     try expectTextContent(nodes[0], "left | right");
 }
 
+test "link reference definitions on one line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const nodes = try parse(arena.allocator(),
+        \\[foo]: /url "title"
+        \\   [Bar baz]: <my url> 'it\'s'
+        \\[x]:/u (t)
+        \\[y]: /u
+        \\
+        \\text
+    , .{});
+    try std.testing.expectEqual(@as(usize, 5), nodes.len);
+    const foo = nodes[0].link_definition;
+    try std.testing.expectEqualStrings("foo", foo.label);
+    try std.testing.expectEqualStrings("/url", foo.url);
+    try std.testing.expectEqualStrings("title", foo.title);
+    const bar = nodes[1].link_definition;
+    try std.testing.expectEqualStrings("Bar baz", bar.label);
+    try std.testing.expectEqualStrings("my url", bar.url);
+    try std.testing.expectEqualStrings("it\\'s", bar.title);
+    try std.testing.expectEqualStrings("t", nodes[2].link_definition.title);
+    try std.testing.expectEqualStrings("", nodes[3].link_definition.title);
+    try expectDefaultText(nodes[4], "text");
+}
+
+test "what is no link reference definition stays text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    for ([_][]const u8{
+        "[foo]: /url \"title\" ok",
+        "[foo]:",
+        "[]: /url",
+        "[ ]: /url",
+        "[a[b]: /url",
+        "[foo]: <bar>(baz)",
+        "[foo] : /url",
+        "[^1]: a footnote",
+        "    [foo]: /url",
+    }) |source| {
+        const nodes = try parse(arena.allocator(), source, .{});
+        try std.testing.expect(nodes[0].* == .text);
+    }
+
+    // It can't interrupt a paragraph.
+    const nodes = try parse(arena.allocator(), "para\n[foo]: /url\n", .{});
+    try std.testing.expect(nodes[1].* == .text);
+}
+
 test "other unimplemented block concepts remain available as text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1260,6 +1317,81 @@ const Context = struct {
         }
     }
 
+    const LinkDefinition = @FieldType(Node, "link_definition");
+
+    /// A link reference definition that `line` is whole, as CommonMark's has it on one line: a
+    /// label of up to 999 characters with no bracket unescaped and not all blank, a colon, a
+    /// destination in angle brackets or without spaces and with balanced parentheses, and maybe a
+    /// title in double or single quotes or parentheses after a space. A label starting with `^`
+    /// is a footnote's, and no link's.
+    fn parseLinkDefinition(line: []const u8) ?LinkDefinition {
+        if (line.len < 4 or line[0] != '[' or line[1] == '^') return null;
+        var at: usize = 1;
+        while (at < line.len and line[at] != ']') : (at += 1) {
+            if (line[at] == '[') return null;
+            if (line[at] == '\\') at += 1;
+        }
+        if (at >= line.len or at > 1000) return null;
+        const label = line[1..at];
+        if (std.mem.trim(u8, label, " \t").len == 0) return null;
+        at += 1;
+        if (at >= line.len or line[at] != ':') return null;
+        at += 1;
+        while (at < line.len and (line[at] == ' ' or line[at] == '\t')) at += 1;
+        if (at >= line.len) return null;
+
+        var url: []const u8 = undefined;
+        if (line[at] == '<') {
+            const start = at + 1;
+            at = start;
+            while (at < line.len and line[at] != '>') : (at += 1) {
+                if (line[at] == '<') return null;
+                if (line[at] == '\\') at += 1;
+            }
+            if (at >= line.len) return null;
+            url = line[start..at];
+            at += 1;
+        } else {
+            const start = at;
+            var depth: usize = 0;
+            while (at < line.len and line[at] > ' ' and line[at] != 0x7f) : (at += 1) {
+                switch (line[at]) {
+                    '\\' => at += 1,
+                    '(' => depth += 1,
+                    ')' => {
+                        if (depth == 0) return null;
+                        depth -= 1;
+                    },
+                    else => {},
+                }
+            }
+            if (depth != 0) return null;
+            url = line[start..@min(at, line.len)];
+            if (url.len == 0) return null;
+        }
+
+        const spaced = at < line.len and (line[at] == ' ' or line[at] == '\t');
+        while (at < line.len and (line[at] == ' ' or line[at] == '\t')) at += 1;
+        if (at >= line.len) return .{ .label = label, .url = url, .title = "" };
+        if (!spaced) return null;
+        const close: u8 = switch (line[at]) {
+            '"' => '"',
+            '\'' => '\'',
+            '(' => ')',
+            else => return null,
+        };
+        const start = at + 1;
+        at = start;
+        while (at < line.len and line[at] != close) : (at += 1) {
+            if (close == ')' and line[at] == '(') return null;
+            if (line[at] == '\\') at += 1;
+        }
+        if (at >= line.len) return null;
+        const title = line[start..at];
+        if (std.mem.trim(u8, line[at + 1 ..], " \t").len != 0) return null;
+        return .{ .label = label, .url = url, .title = title };
+    }
+
     fn appendTextNode(ctx: *Context, arena: std.mem.Allocator, line: []const u8, options: Options) !void {
         const node = try arena.create(Node);
         node.* = .{ .text = try parseLineText(arena, line, options) };
@@ -1657,6 +1789,14 @@ const Context = struct {
         }
 
         if (try ctx.convertPreviousTextToTable(arena, skipped_line, options)) return;
+
+        // A definition can't interrupt a paragraph.
+        const in_paragraph = ctx.previous_line != null and ctx.previous_node != null and ctx.previous_node.?.* == .text;
+        if (skipped < 4 and !in_paragraph) if (parseLinkDefinition(skipped_line)) |definition| {
+            const node = try arena.create(Node);
+            node.* = .{ .link_definition = definition };
+            return ctx.appendNode(arena, node);
+        };
 
         switch (line[skipped]) {
             '#' => {

@@ -263,6 +263,7 @@ pub const Renderer = struct {
                 .footnote => {},
                 .alert => {},
                 .container => {},
+                .link_definition => {},
             }
         }
     }

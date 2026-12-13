@@ -100,6 +100,7 @@ fn renderNode(writer: *std.Io.Writer, node: *markdown.Node) std.Io.Writer.Error!
         },
         .alert => try writer.writeAll("<aside class=\"alert\"></aside>\n"),
         .container => try writer.writeAll("<div class=\"container\"></div>\n"),
+        .link_definition => {},
     }
 }
 
