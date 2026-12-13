@@ -101,6 +101,15 @@ fn renderNode(writer: *std.Io.Writer, node: *markdown.Node) std.Io.Writer.Error!
         .alert => try writer.writeAll("<aside class=\"alert\"></aside>\n"),
         .container => try writer.writeAll("<div class=\"container\"></div>\n"),
         .link_definition => {},
+        // Escaped, as other HTML in the source is: the renderer passes no raw HTML through.
+        .html_block => |block| {
+            try writer.writeAll("<p>");
+            for (block.lines.items, 0..) |line, index| {
+                if (index > 0) try writer.writeByte('\n');
+                try writeEscaped(writer, line, .text);
+            }
+            try writer.writeAll("</p>\n");
+        },
     }
 }
 
@@ -327,6 +336,16 @@ test "headings blocks lists quotes code and tables" {
     try expectContains(html, "<pre><code class=\"language-zig\">&lt;tag&gt;&amp;</code></pre>");
     try expectContains(html, "<th style=\"text-align: left\">Name</th>");
     try expectContains(html, "<td style=\"text-align: right\">right</td>");
+}
+
+test "an HTML block is written escaped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const nodes = try markdown.parse(arena.allocator(), "<div>\n<b>x</b>\n", .{});
+    const html = try renderAlloc(std.testing.allocator, nodes, .{ .document = false });
+    defer std.testing.allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>&lt;div&gt;\n&lt;b&gt;x&lt;/b&gt;</p>\n", html);
 }
 
 test "a column without alignment has no style" {

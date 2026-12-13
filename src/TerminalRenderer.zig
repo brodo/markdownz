@@ -147,6 +147,7 @@ const Builder = struct {
             .alert => try self.addTextBlock(quote_depth, "[alert]", .{ .bold = true, .fg = .{ .index = 3 } }),
             .container => try self.addTextBlock(quote_depth, "[container]", .{ .dim = true }),
             .link_definition => {},
+            .html_block => |block| for (block.lines.items) |line| try self.addTextBlock(quote_depth, line, .{}),
         };
     }
 

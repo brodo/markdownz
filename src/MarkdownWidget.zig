@@ -264,6 +264,13 @@ pub const Renderer = struct {
                 .alert => {},
                 .container => {},
                 .link_definition => {},
+                .html_block => |block| {
+                    const tl = self.getTextLayout();
+                    for (block.lines.items) |line| {
+                        tl.addText(line, .{});
+                        tl.addText("\n", .{});
+                    }
+                },
             }
         }
     }

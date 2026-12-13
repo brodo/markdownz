@@ -34,6 +34,13 @@ pub const Node = union(enum) {
     ///
     /// :::
     container: void,
+    /// An HTML block, as CommonMark's seven kinds of it start and end: its lines as written.
+    html_block: struct {
+        /// CommonMark's kind, 1 to 7, which says where the block ends.
+        kind: u3,
+        lines: std.ArrayList([]const u8),
+        closed: bool,
+    },
     /// A link reference definition on one line: `[label]: destination "title"`. Its slices are
     /// as written, escapes and all; `title` is empty where it has none.
     link_definition: struct {
@@ -843,6 +850,61 @@ test "what is no link reference definition stays text" {
     // It can't interrupt a paragraph.
     const nodes = try parse(arena.allocator(), "para\n[foo]: /url\n", .{});
     try std.testing.expect(nodes[1].* == .text);
+}
+
+test "HTML blocks keep their lines until their kind ends them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const div = try parse(arena.allocator(), "<div>\n*hello*\n\n*after*\n", .{});
+    try std.testing.expectEqual(@as(usize, 2), div.len);
+    const block = div[0].html_block;
+    try std.testing.expectEqual(@as(u3, 6), block.kind);
+    try std.testing.expect(block.closed);
+    try std.testing.expectEqual(@as(usize, 2), block.lines.items.len);
+    try std.testing.expectEqualStrings("*hello*", block.lines.items[1]);
+    try std.testing.expect(div[1].text[0] == .italic);
+
+    // A comment ends on the line that closes it, blank lines and all.
+    const comment = try parse(arena.allocator(), "<!-- a\n\nb -->*c*\nd\n", .{});
+    try std.testing.expectEqual(@as(usize, 2), comment.len);
+    try std.testing.expectEqual(@as(u3, 2), comment[0].html_block.kind);
+    try std.testing.expectEqual(@as(usize, 3), comment[0].html_block.lines.items.len);
+    try expectDefaultText(comment[1], "d");
+
+    const pre = try parse(arena.allocator(), "  <pre>\nx\n\n</PRE>\n", .{});
+    try std.testing.expectEqual(@as(u3, 1), pre[0].html_block.kind);
+    try std.testing.expectEqualStrings("  <pre>", pre[0].html_block.lines.items[0]);
+    try std.testing.expectEqual(@as(usize, 4), pre[0].html_block.lines.items.len);
+
+    for ([_]struct { []const u8, u3 }{
+        .{ "<?php", 3 },
+        .{ "<!DOCTYPE html>", 4 },
+        .{ "<![CDATA[", 5 },
+        .{ "</div>", 6 },
+        .{ "<a href=\"x\">", 7 },
+        .{ "<custom-tag/>", 7 },
+    }) |case| {
+        const nodes = try parse(arena.allocator(), case[0], .{});
+        try std.testing.expectEqual(case[1], nodes[0].html_block.kind);
+    }
+}
+
+test "the seventh kind of HTML block can't interrupt a paragraph, and inline tags are text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const after_text = try parse(arena.allocator(), "Foo\n<a href=\"bar\">\nbaz\n", .{});
+    try std.testing.expectEqual(@as(usize, 3), after_text.len);
+    try std.testing.expect(after_text[1].* == .text);
+
+    const div = try parse(arena.allocator(), "Foo\n<div>\nbar\n", .{});
+    try std.testing.expect(div[1].* == .html_block);
+
+    for ([_][]const u8{ "<em>html</em>", "<a href=\"x\"> text", "a <b>c</b>", "    <div>", "<>" }) |source| {
+        const nodes = try parse(arena.allocator(), source, .{});
+        try std.testing.expect(nodes[0].* == .text);
+    }
 }
 
 test "other unimplemented block concepts remain available as text" {
@@ -1778,6 +1840,16 @@ const Context = struct {
         }
 
         const skipped = skipBlank(line);
+        if (ctx.openHtmlBlock()) |node| {
+            const block = &node.html_block;
+            if (block.kind >= 6 and skipped == line.len) {
+                block.closed = true;
+            } else {
+                try block.lines.append(arena, line);
+                if (htmlBlockEnds(block.kind, line)) block.closed = true;
+                return;
+            }
+        }
         if (skipped == line.len) return ctx.handleBlankLine(arena);
         defer ctx.previous_line = line;
         const skipped_line = line[skipped..];
@@ -1790,8 +1862,14 @@ const Context = struct {
 
         if (try ctx.convertPreviousTextToTable(arena, skipped_line, options)) return;
 
-        // A definition can't interrupt a paragraph.
+        // A definition, and the seventh kind of HTML block, can't interrupt a paragraph.
         const in_paragraph = ctx.previous_line != null and ctx.previous_node != null and ctx.previous_node.?.* == .text;
+        if (skipped < 4) if (htmlBlockStart(skipped_line, in_paragraph)) |kind| {
+            const node = try arena.create(Node);
+            node.* = .{ .html_block = .{ .kind = kind, .lines = .empty, .closed = htmlBlockEnds(kind, skipped_line) } };
+            try node.html_block.lines.append(arena, line);
+            return ctx.appendNode(arena, node);
+        };
         if (skipped < 4 and !in_paragraph) if (parseLinkDefinition(skipped_line)) |definition| {
             const node = try arena.create(Node);
             node.* = .{ .link_definition = definition };
@@ -1890,6 +1968,128 @@ const Context = struct {
                 return ctx.appendTextNode(arena, skipped_line, options);
             },
         }
+    }
+
+    fn openHtmlBlock(ctx: *Context) ?*Node {
+        if (ctx.previous_node) |node| if (node.* == .html_block and !node.html_block.closed) return node;
+        if (ctx.graph.items.len > 0) {
+            const node = ctx.graph.items[ctx.graph.items.len - 1];
+            if (node.* == .html_block and !node.html_block.closed) return node;
+        }
+        return null;
+    }
+
+    const html_raw_tags = [_][]const u8{ "pre", "script", "style", "textarea" };
+
+    const html_block_tags = [_][]const u8{
+        "address",  "article",  "aside",    "base",       "basefont", "blockquote", "body",   "caption",
+        "center",   "col",      "colgroup", "dd",         "details",  "dialog",     "dir",    "div",
+        "dl",       "dt",       "fieldset", "figcaption", "figure",   "footer",     "form",   "frame",
+        "frameset", "h1",       "h2",       "h3",         "h4",       "h5",         "h6",     "head",
+        "header",   "hr",       "html",     "iframe",     "legend",   "li",         "link",   "main",
+        "menu",     "menuitem", "nav",      "noframes",   "ol",       "optgroup",   "option", "p",
+        "param",    "search",   "section",  "summary",    "table",    "tbody",      "td",     "tfoot",
+        "th",       "thead",    "title",    "tr",         "track",    "ul",
+    };
+
+    /// The kind of HTML block, 1 to 7, that `text`, from its first character not a space,
+    /// starts, as CommonMark 0.31.2 defines them; the seventh can't interrupt a paragraph.
+    fn htmlBlockStart(text: []const u8, in_paragraph: bool) ?u3 {
+        if (text.len < 2 or text[0] != '<') return null;
+        const after = text[1..];
+        for (html_raw_tags) |tag| {
+            if (std.ascii.startsWithIgnoreCase(after, tag) and endsTagName(after[tag.len..])) return 1;
+        }
+        if (std.mem.startsWith(u8, after, "!--")) return 2;
+        if (after[0] == '?') return 3;
+        if (after[0] == '!' and after.len > 1 and std.ascii.isAlphabetic(after[1])) return 4;
+        if (std.mem.startsWith(u8, after, "![CDATA[")) return 5;
+        const name = if (after[0] == '/') after[1..] else after;
+        for (html_block_tags) |tag| {
+            if (!std.ascii.startsWithIgnoreCase(name, tag)) continue;
+            const tail = name[tag.len..];
+            if (endsTagName(tail) or std.mem.startsWith(u8, tail, "/>")) return 6;
+        }
+        if (!in_paragraph) {
+            if (completeHtmlTag(text)) |end| {
+                if (std.mem.trim(u8, text[end..], " \t").len == 0) return 7;
+            }
+        }
+        return null;
+    }
+
+    fn endsTagName(tail: []const u8) bool {
+        return tail.len == 0 or tail[0] == ' ' or tail[0] == '\t' or tail[0] == '>';
+    }
+
+    /// Whether `line` ends an HTML block of `kind`; the sixth and seventh end before a blank line.
+    fn htmlBlockEnds(kind: u3, line: []const u8) bool {
+        return switch (kind) {
+            1 => closesRawTag(line),
+            2 => std.mem.find(u8, line, "-->") != null,
+            3 => std.mem.find(u8, line, "?>") != null,
+            4 => std.mem.findScalar(u8, line, '>') != null,
+            5 => std.mem.find(u8, line, "]]>") != null,
+            else => false,
+        };
+    }
+
+    /// Whether `text` holds `</pre>`, `</script>`, `</style>` or `</textarea>`, in any case.
+    fn closesRawTag(text: []const u8) bool {
+        var at: usize = 0;
+        while (std.mem.find(u8, text[at..], "</")) |found| {
+            const tail = text[at + found + 2 ..];
+            for (html_raw_tags) |tag| {
+                const named = std.ascii.startsWithIgnoreCase(tail, tag);
+                if (named and tail.len > tag.len and tail[tag.len] == '>') return true;
+            }
+            at += found + 2;
+        }
+        return false;
+    }
+
+    /// Where a complete open or closing tag that starts `text` ends, as CommonMark's raw HTML has it.
+    fn completeHtmlTag(text: []const u8) ?usize {
+        if (text.len < 3 or text[0] != '<') return null;
+        var at: usize = 1;
+        const closing = text[at] == '/';
+        if (closing) at += 1;
+        if (at >= text.len or !std.ascii.isAlphabetic(text[at])) return null;
+        while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or text[at] == '-')) at += 1;
+        if (closing) {
+            while (at < text.len and isHtmlSpace(text[at])) at += 1;
+            return if (at < text.len and text[at] == '>') at + 1 else null;
+        }
+        while (true) {
+            const before = at;
+            while (at < text.len and isHtmlSpace(text[at])) at += 1;
+            if (at >= text.len) return null;
+            if (text[at] == '>') return at + 1;
+            if (text[at] == '/') return if (at + 1 < text.len and text[at + 1] == '>') at + 2 else null;
+            if (at == before) return null;
+            // An attribute: its name, and maybe a value.
+            if (!(std.ascii.isAlphabetic(text[at]) or text[at] == '_' or text[at] == ':')) return null;
+            while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or
+                std.mem.findScalar(u8, "_.:-", text[at]) != null)) at += 1;
+            var look = at;
+            while (look < text.len and isHtmlSpace(text[look])) look += 1;
+            if (look >= text.len or text[look] != '=') continue;
+            at = look + 1;
+            while (at < text.len and isHtmlSpace(text[at])) at += 1;
+            if (at >= text.len) return null;
+            if (text[at] == '"' or text[at] == '\'') {
+                const end = std.mem.findScalar(u8, text[at + 1 ..], text[at]) orelse return null;
+                at += end + 2;
+            } else {
+                const value_start = at;
+                while (at < text.len and std.mem.findScalar(u8, " \t\n\"'=<>`", text[at]) == null) at += 1;
+                if (at == value_start) return null;
+            }
+        }
+    }
+
+    fn isHtmlSpace(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\n';
     }
 
     fn openCodeBlock(ctx: *Context) ?*Node {
