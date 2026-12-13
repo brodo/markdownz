@@ -83,9 +83,18 @@ Special Markdown characters stay literal here: **bold** [link](url)
 | Escaped \| pipe | `a\|b` | Pipes remain in their cells |
 | Missing value | | Empty cells are padded |
 
+## Escapes, references, autolinks and HTML
+
+\*Escaped stars\* stay literal, &copy; and &#x263A; are characters, <https://ziglang.org> and www.ziglang.org are links, and <kbd>raw HTML</kbd> is kept as written.\
+A backslash or two spaces at the end of a line break it.
+
+[A link by reference][zig] uses a definition elsewhere in the document.
+
+[zig]: https://ziglang.org/ "Zig"
+
 ## Unsupported syntax
 
-Automatic URLs, subscript/superscript, alerts, footnotes, containers, HTML, general backslash escapes, and entities are not recognized as dedicated Markdown features. Supported block and inline rules may still interpret portions of that source; for example, alert-like lines are block quotes. Table parsing handles escaped pipes specially so they remain inside their cells.
+Subscript/superscript, alerts, footnotes and containers are not recognized as dedicated Markdown features. Supported block and inline rules may still interpret portions of that source; for example, alert-like lines are block quotes.
 
 ## Final paragraph
 

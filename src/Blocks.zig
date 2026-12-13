@@ -695,7 +695,7 @@ fn closesRawTag(text: []const u8) bool {
 }
 
 /// Where a complete open or closing tag that starts `text` ends, as CommonMark's raw HTML has it.
-fn completeTag(text: []const u8) ?usize {
+pub fn completeTag(text: []const u8) ?usize {
     if (text.len < 3 or text[0] != '<') return null;
     var at: usize = 1;
     const closing = text[at] == '/';

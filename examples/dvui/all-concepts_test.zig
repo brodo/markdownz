@@ -24,7 +24,8 @@ test "default viewer document exercises supported concepts" {
     try std.testing.expect(hasSection(nodes, .image));
     try std.testing.expect(hasSection(nodes, .bold));
     try std.testing.expect(hasSection(nodes, .italic));
-    try std.testing.expect(hasSection(nodes, .bold_italic));
+    try std.testing.expect(hasSection(nodes, .html));
+    try std.testing.expect(hasSection(nodes, .hard_break));
     try std.testing.expect(hasSection(nodes, .strike_through));
     try std.testing.expect(hasSection(nodes, .highlight));
     try std.testing.expect(hasSection(nodes, .code));
@@ -75,7 +76,6 @@ fn hasSections(sections: []const markdown.Node.Section, expected: std.meta.Tag(m
     for (sections) |section| {
         if (std.meta.activeTag(section) == expected) return true;
         switch (section) {
-            .bold_italic => |children| if (hasSections(children, expected)) return true,
             .bold => |children| if (hasSections(children, expected)) return true,
             .italic => |children| if (hasSections(children, expected)) return true,
             .underline => |children| if (hasSections(children, expected)) return true,

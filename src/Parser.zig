@@ -1,7 +1,9 @@
-//! TODO: Support UTF-8 properly, all checks atm assume ascii encoding
+//! Markdown read into nodes: its blocks by `Blocks.zig`, its inlines by `Inlines.zig`.
 
 const std = @import("std");
 const Blocks = @import("Blocks.zig");
+const Characters = @import("Characters.zig");
+const Inlines = @import("Inlines.zig");
 const max_nesting_depth = 128;
 
 pub const Node = union(enum) {
@@ -19,10 +21,10 @@ pub const Node = union(enum) {
     /// A fenced or an indented code block. Its lines are as written, without what the indent of
     /// the opening fence, or the four columns of an indented block, take from each.
     code_block: struct {
-        /// The first word of the info string, as written.
+        /// The first word of the info string.
         language: []const u8,
-        /// What follows the opening fence, without the spaces around it, as written; empty for an
-        /// indented block.
+        /// What follows the opening fence, without the spaces around it, its backslash escapes
+        /// and references to characters decoded; empty for an indented block.
         info: []const u8,
         /// The indent of the opening fence.
         initial_indentation: usize,
@@ -57,8 +59,8 @@ pub const Node = union(enum) {
         closed: bool,
     },
     /// A link reference definition: `[label]: destination "title"`, which starts a paragraph and
-    /// may run over lines. Its slices are as written, escapes and all, with a line feed where a
-    /// line ends; `title` is empty where it has none.
+    /// may run over lines. Its label is as written, with a line feed where a line ends; its
+    /// destination and title are decoded, and `title` is empty where it has none.
     link_definition: struct {
         label: []const u8,
         url: []const u8,
@@ -92,24 +94,42 @@ pub const Node = union(enum) {
         task: ?bool,
     };
 
+    /// An inline, as CommonMark reads it. Emphasis nests: `***a***` is an italic that holds a
+    /// bold. `sourcesOf` gives where each of the sections `parse` made is in the source.
     pub const Section = union(enum) {
+        /// Text, its backslash escapes and references to characters decoded.
         default: []const u8,
+        /// A code span's text: its line endings spaces, and the space at each end taken where
+        /// both have one.
         code: []const u8,
-        // This is just to make the matching logic easier
-        bold_italic: []Section,
         bold: []Section,
         italic: []Section,
+        /// `__text__`, where `Options.underline_extension` asks for it.
         underline: []Section,
+        /// GitHub's text struck through, between one tilde or two.
         strike_through: []Section,
+        /// `==text==`, where `Options.highlight_extension` asks for it.
         highlight: []Section,
         subscript: []Section,
         superscript: []Section,
+        /// `:name:`, where `Options.emoji_shortcodes` asks for it.
         emoji_shortcode: []const u8,
         /// Only present if `typographic_parsing` is enabled
         typographic: []const u8,
+        /// Raw HTML, as written: a tag, a comment, a processing instruction, a declaration or a
+        /// CDATA section.
+        html: []const u8,
+        /// The end of a line within a paragraph.
+        soft_break,
+        /// The end of a line after two spaces or more, or a backslash.
+        hard_break,
+        /// A link inline, by reference, an autolink `<…>`, or a bare address of GitHub's.
         link: struct {
+            /// The link's text.
             title: []Section,
+            /// Its title, decoded; empty where it has none.
             hover_text: []const u8,
+            /// Its destination, decoded: `mailto:` before an email address.
             url: []const u8,
         },
         image: struct {
@@ -143,19 +163,27 @@ pub const Options = struct {
     } = .loose,
     /// Parse `__text__` as an `underline` node
     underline_extension: bool = false,
+    /// Parse `==text==` as a `highlight` node
+    highlight_extension: bool = true,
+    /// Parse `:name:` as an `emoji_shortcode` node
+    emoji_shortcodes: bool = true,
+    /// Take `{id}` at the end of an ATX heading as its `id`
+    heading_ids: bool = true,
 };
 
-/// Parses `buffer` into a list of nodes, its blocks as CommonMark 0.31.2 reads them, with the
-/// tables and tasks of GitHub's extensions. Malformed markdown is kept as text, so only
-/// allocation fails. Allocations are not freed individually, so pass an arena. The result
-/// references `buffer`.
+/// Parses `buffer` into a list of nodes, its blocks and inlines as CommonMark 0.31.2 reads them,
+/// with the tables, tasks, text struck through and bare addresses of GitHub's extensions.
+/// Malformed markdown is kept as text, so only allocation fails. Allocations are not freed
+/// individually, so pass an arena. The result references `buffer`.
 pub fn parse(arena: std.mem.Allocator, buffer: []const u8, options: Options) error{OutOfMemory}![]*Node {
     const from: usize = if (std.mem.startsWith(u8, buffer, "\xEF\xBB\xBF")) 3 else 0;
     var builder: Builder = .{
         .arena = arena,
+        .buffer = buffer,
         .tree = try Blocks.parse(arena, buffer, from, max_nesting_depth),
         .options = options,
     };
+    try builder.define(0);
     var nodes = try builder.blocks(0);
     return nodes.toOwnedSlice(arena);
 }
@@ -179,6 +207,16 @@ pub fn elementSourceOf(element: *const Node.Element) Source {
     return located.source;
 }
 
+/// The source of each of the sections `parse` made, of a node's text, a table's cell, or what a
+/// section holds: a slice as long as `sections`. A section's source runs from its first byte to
+/// its last, its markers and all; sections made otherwise have none.
+pub fn sourcesOf(sections: []const Node.Section) []const Source {
+    if (sections.len == 0) return &.{};
+    const after: [*]const u8 = @ptrCast(sections.ptr + sections.len);
+    const sources: [*]const Source = @ptrCast(@alignCast(after));
+    return sources[0..sections.len];
+}
+
 fn Located(comptime T: type) type {
     return struct { value: T, source: Source };
 }
@@ -186,8 +224,64 @@ fn Located(comptime T: type) type {
 /// Makes nodes of the blocks `Blocks.parse` read.
 const Builder = struct {
     arena: std.mem.Allocator,
+    buffer: []const u8,
     tree: Blocks.Tree,
     options: Options,
+    definitions: Inlines.Definitions = .empty,
+
+    /// Takes the link reference definitions of the paragraphs in the container `id`, and in the
+    /// containers it holds, in the order of the text.
+    fn define(b: *Builder, id: u32) error{OutOfMemory}!void {
+        for (b.tree.node(id).children.items) |child| {
+            const block = b.tree.node(child);
+            switch (block.kind) {
+                .document, .quote, .list, .item => try b.define(child),
+                .paragraph, .heading => if (block.kind == .paragraph or block.setext) {
+                    if (b.taskSkip(id, child) > 0) continue;
+                    const text = try Blocks.content(b.arena, block.lines.items);
+                    var at: usize = 0;
+                    while (at < text.len) {
+                        const definition = Blocks.parseDefinition(text[at..]) orelse break;
+                        at += definition.end + 1;
+                        const label = try Characters.normalizeLabel(b.arena, definition.label);
+                        const entry = try b.definitions.getOrPut(b.arena, label);
+                        if (entry.found_existing) continue;
+                        entry.value_ptr.* = .{
+                            .url = try Characters.unescape(b.arena, definition.url),
+                            .title = try Characters.unescape(b.arena, definition.title),
+                        };
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// How many bytes of the block `id` a task's marker takes, where it is the first paragraph
+    /// of the item `parent`.
+    fn taskSkip(b: *Builder, parent: u32, id: u32) usize {
+        const item = b.tree.node(parent);
+        const block = b.tree.node(id);
+        if (item.kind != .item or item.children.items[0] != id or block.kind != .paragraph) return 0;
+        const marker = taskMarker(std.mem.trimStart(u8, block.lines.items[0].text, " \t")) orelse return 0;
+        return marker.len;
+    }
+
+    /// Where the first byte of `bytes`, a slice of the text of `line`, is in the buffer.
+    fn offsetOf(b: *Builder, bytes: []const u8, line: Blocks.Line) usize {
+        if (bytes.len == 0) return b.tree.line_ends[line.index];
+        const at = @intFromPtr(bytes.ptr);
+        const start = @intFromPtr(b.buffer.ptr);
+        if (at >= start and at <= start + b.buffer.len) return at - start;
+        // A line whose tab was taken in part is a copy, whose end is the line's end.
+        const in_line = at - @intFromPtr(line.text.ptr);
+        return b.tree.line_ends[line.index] - (line.text.len - in_line);
+    }
+
+    /// The sections of `text`, a slice of the text of `line`.
+    fn lineInlines(b: *Builder, text: []const u8, line: Blocks.Line) error{OutOfMemory}![]Node.Section {
+        return b.inlines(text, &.{.{ .at = 0, .source = b.offsetOf(text, line) }});
+    }
 
     fn create(b: *Builder, value: Node, start: usize, end: usize) error{OutOfMemory}!*Node {
         const located = try b.arena.create(Located(Node));
@@ -215,12 +309,12 @@ const Builder = struct {
             .heading => if (block.setext) return b.paragraph(out, id, 0) else heading: {
                 const line = atxText(block.lines.items[0].text);
                 const brace = std.mem.findScalarLast(u8, line, '{');
-                const has_id = brace != null and line.len > 1 and line[line.len - 1] == '}';
+                const has_id = b.options.heading_ids and brace != null and line.len > 1 and line[line.len - 1] == '}';
                 const text = if (has_id) std.mem.trimEnd(u8, line[0..brace.?], " \t") else line;
                 break :heading try b.create(.{ .heading = .{
                     .id = if (has_id) line[brace.? + 1 .. line.len - 1] else null,
                     .level = block.level,
-                    .text = try b.inlines(text),
+                    .text = try b.lineInlines(text, block.lines.items[0]),
                     .parent = null,
                     .children = .empty,
                 } }, block.start, end);
@@ -228,7 +322,7 @@ const Builder = struct {
             .rule => try b.create(.horizontal_rule, block.start, end),
             .fenced_code, .indented_code => code: {
                 const fenced = block.kind == .fenced_code;
-                const info = block.info;
+                const info = try Characters.unescape(b.arena, block.info);
                 break :code try b.create(.{ .code_block = .{
                     .language = info[0 .. std.mem.findAny(u8, info, " \t") orelse info.len],
                     .info = info,
@@ -257,8 +351,9 @@ const Builder = struct {
         return out;
     }
 
-    fn inlines(b: *Builder, text: []const u8) error{OutOfMemory}![]Node.Section {
-        return Inlines.parseLineText(b.arena, text, b.options);
+    /// The sections of `text`, whose bytes `segments` say where in the buffer they are.
+    fn inlines(b: *Builder, text: []const u8, segments: []const Inlines.Segment) error{OutOfMemory}![]Node.Section {
+        return Inlines.parse(b.arena, text, segments, .{ .definitions = &b.definitions, .options = b.options });
     }
 
     /// The nodes of a paragraph, or of a setext heading: the link reference definitions it starts
@@ -276,8 +371,8 @@ const Builder = struct {
             const start = if (line == 0) block.start else held[line].start;
             try out.append(b.arena, try b.create(.{ .link_definition = .{
                 .label = definition.label,
-                .url = definition.url,
-                .title = definition.title,
+                .url = try Characters.unescape(b.arena, definition.url),
+                .title = try Characters.unescape(b.arena, definition.title),
             } }, start, b.tree.line_ends[held[line + count - 1].index]));
             line += count;
             at += definition.end + 1;
@@ -286,7 +381,21 @@ const Builder = struct {
         const body = std.mem.trim(u8, text[@min(at, text.len)..], " \t\n");
         if (body.len == 0) return;
         const start = if (line == 0) block.start else held[line].start;
-        const sections = try b.inlines(body);
+        // Where each line's text is in the content, and in the buffer, from the body's start on.
+        const body_at = @intFromPtr(body.ptr) - @intFromPtr(text.ptr);
+        var segments: std.ArrayList(Inlines.Segment) = .empty;
+        var content_at: usize = 0;
+        for (held) |held_line| {
+            const trimmed = std.mem.trimStart(u8, held_line.text, " \t");
+            const source = b.offsetOf(trimmed, held_line);
+            if (content_at + trimmed.len >= body_at) {
+                if (segments.items.len == 0) {
+                    try segments.append(b.arena, .{ .at = 0, .source = source + (body_at -| content_at) });
+                } else try segments.append(b.arena, .{ .at = content_at - body_at, .source = source });
+            }
+            content_at += trimmed.len + 1;
+        }
+        const sections = try b.inlines(body, segments.items);
         const node: Node = if (block.kind == .heading) .{ .heading = .{
             .id = null,
             .level = block.level,
@@ -360,24 +469,36 @@ const Builder = struct {
         const columns = try b.arena.alloc(Node.Column, delimiters.len);
         for (columns, header, delimiters) |*column, text, delimiter| column.* = .{
             .alignment = Blocks.alignment(delimiter).?,
-            .header = try b.cell(text),
+            .header = try b.cell(text, held[0]),
             .values = try b.arena.alloc([]Node.Section, rows.len),
         };
         for (rows, 0..) |row, r| {
             const cells = try Blocks.cells(b.arena, row.text);
             for (columns, 0..) |*column, c| {
-                column.values[r] = if (c < cells.len) try b.cell(cells[c]) else &.{};
+                column.values[r] = if (c < cells.len) try b.cell(cells[c], row) else &.{};
             }
         }
         return columns;
     }
 
-    /// A table's cell, each `\|` in it a pipe.
-    fn cell(b: *Builder, text: []const u8) error{OutOfMemory}![]Node.Section {
-        if (std.mem.find(u8, text, "\\|") == null) return b.inlines(text);
-        const unpiped = try b.arena.alloc(u8, text.len - std.mem.count(u8, text, "\\|"));
-        _ = std.mem.replace(u8, text, "\\|", "|", unpiped);
-        return b.inlines(unpiped);
+    /// A table's cell, a slice of the text of `row`, each `\|` in it a pipe.
+    fn cell(b: *Builder, text: []const u8, row: Blocks.Line) error{OutOfMemory}![]Node.Section {
+        if (std.mem.find(u8, text, "\\|") == null) return b.lineInlines(text, row);
+        var unpiped: std.ArrayList(u8) = try .initCapacity(b.arena, text.len);
+        var segments: std.ArrayList(Inlines.Segment) = .empty;
+        const source = b.offsetOf(text, row);
+        var pieces = std.mem.splitSequence(u8, text, "\\|");
+        var at: usize = 0;
+        var first = true;
+        while (pieces.next()) |piece| : (first = false) {
+            // Before each piece but the first, a pipe, where the pipe after its backslash was.
+            const pipe = @intFromBool(!first);
+            try segments.append(b.arena, .{ .at = unpiped.items.len, .source = source + at - pipe });
+            if (!first) unpiped.appendAssumeCapacity('|');
+            unpiped.appendSliceAssumeCapacity(piece);
+            at += piece.len + 2;
+        }
+        return b.inlines(unpiped.items, segments.items);
     }
 };
 
@@ -443,19 +564,131 @@ fn writeEscaped(w: *std.Io.Writer, text: []const u8) !void {
 
 fn writePlain(w: *std.Io.Writer, sections: []const Node.Section) !void {
     for (sections) |section| switch (section) {
-        .default, .typographic => |text| try writeEscaped(w, text),
+        .default, .typographic, .html => |text| try writeEscaped(w, text),
         .code => |text| {
             try w.writeByte('`');
             try writeEscaped(w, text);
             try w.writeByte('`');
         },
+        .soft_break, .hard_break => try w.writeAll("\\n"),
         .emoji_shortcode => |name| try w.print(":{s}:", .{name}),
-        .bold_italic, .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| {
+        .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| {
             try writePlain(w, nested);
         },
         .link => |link| try writePlain(w, link.title),
         .image => |image| try writePlain(w, image.alt_text),
     };
+}
+
+/// A section's text in runs, as `writeRuns` writes them: what styles it and its text.
+const Run = struct {
+    link: ?Target = null,
+    image: ?Target = null,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    highlight: bool = false,
+    code: bool = false,
+    html: bool = false,
+    emoji: bool = false,
+    text: []const u8 = "",
+
+    const Target = struct { url: []const u8, title: []const u8 };
+
+    fn sameTarget(a: ?Target, b: ?Target) bool {
+        const x = a orelse return b == null;
+        const y = b orelse return false;
+        return std.mem.eql(u8, x.url, y.url) and std.mem.eql(u8, x.title, y.title);
+    }
+
+    fn sameStyle(a: Run, b: Run) bool {
+        return sameTarget(a.link, b.link) and sameTarget(a.image, b.image) and a.bold == b.bold and
+            a.italic == b.italic and a.underline == b.underline and a.strike == b.strike and
+            a.highlight == b.highlight and a.code == b.code and a.html == b.html and a.emoji == b.emoji;
+    }
+};
+
+fn collectRuns(arena: std.mem.Allocator, out: *std.ArrayList(Run), sections: []const Node.Section, style: Run) !void {
+    for (sections) |section| {
+        var run = style;
+        switch (section) {
+            .default, .typographic => |text| run.text = text,
+            .code => |text| {
+                run.code = true;
+                run.text = text;
+            },
+            .html => |text| {
+                run.html = true;
+                run.text = text;
+            },
+            .emoji_shortcode => |name| {
+                run.emoji = true;
+                run.text = name;
+            },
+            .soft_break => run.text = " ",
+            .hard_break => run.text = "\n",
+            .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| {
+                switch (section) {
+                    .bold => run.bold = true,
+                    .italic => run.italic = true,
+                    .underline => run.underline = true,
+                    .strike_through => run.strike = true,
+                    .highlight => run.highlight = true,
+                    else => {},
+                }
+                try collectRuns(arena, out, nested, run);
+                continue;
+            },
+            .link => |link| {
+                run.link = .{ .url = link.url, .title = link.hover_text };
+                try collectRuns(arena, out, link.title, run);
+                continue;
+            },
+            .image => |image| {
+                run.image = .{ .url = image.path, .title = image.hover_text };
+                try collectRuns(arena, out, image.alt_text, run);
+                continue;
+            },
+        }
+        if (run.text.len == 0) continue;
+        if (out.items.len > 0 and out.items[out.items.len - 1].sameStyle(run)) {
+            const last = &out.items[out.items.len - 1];
+            last.text = try std.mem.concat(arena, u8, &.{ last.text, run.text });
+        } else try out.append(arena, run);
+    }
+}
+
+fn writeTarget(w: *std.Io.Writer, tag: []const u8, target: Run.Target) !void {
+    try w.print("<{s} {s}", .{ tag, target.url });
+    if (target.title.len > 0) try w.print(" \"{s}\"", .{target.title});
+    try w.writeByte('>');
+}
+
+/// `sections` as runs of text, each in tags for its styles: `<a url "title">` for a link, `<img
+/// path "title">` for an image, `<b>`, `<i>`, `<u>`, `<s>`, `<m>` for highlight, `<c>` for code,
+/// `<h>` for HTML and `<e>` for an emoji's name. A soft break is a space and a hard one a line
+/// feed.
+fn writeRuns(arena: std.mem.Allocator, w: *std.Io.Writer, sections: []const Node.Section) !void {
+    var runs: std.ArrayList(Run) = .empty;
+    try collectRuns(arena, &runs, sections, .{});
+    for (runs.items) |run| {
+        if (run.link) |link| try writeTarget(w, "a", link);
+        if (run.image) |image| try writeTarget(w, "img", image);
+        const tags = [_]struct { bool, []const u8 }{
+            .{ run.bold, "b" },      .{ run.italic, "i" }, .{ run.underline, "u" }, .{ run.strike, "s" },
+            .{ run.highlight, "m" }, .{ run.code, "c" },   .{ run.html, "h" },      .{ run.emoji, "e" },
+        };
+        for (tags) |tag| if (tag[0]) try w.print("<{s}>", .{tag[1]});
+        try w.writeAll(run.text);
+        var i = tags.len;
+        while (i > 0) {
+            i -= 1;
+            if (tags[i][0]) try w.print("</{s}>", .{tags[i][1]});
+        }
+        if (run.image != null) try w.writeAll("</img>");
+        if (run.link != null) try w.writeAll("</a>");
+    }
 }
 
 fn writeLines(w: *std.Io.Writer, lines: []const []const u8) !void {
@@ -466,18 +699,24 @@ fn writeLines(w: *std.Io.Writer, lines: []const []const u8) !void {
     }
 }
 
-fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
+/// A text in runs, as `writeRuns` writes it, where `runs` is given, or else plain.
+fn writeText(w: *std.Io.Writer, runs: ?std.mem.Allocator, sections: []const Node.Section) !void {
+    if (runs) |arena| return writeRuns(arena, w, sections);
+    return writePlain(w, sections);
+}
+
+fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize, runs: ?std.mem.Allocator) !void {
     for (nodes) |node| {
         try w.splatByteAll(' ', depth * 2);
         switch (node.*) {
             .text => |sections| {
                 try w.writeAll("p: ");
-                try writePlain(w, sections);
+                try writeText(w, runs, sections);
             },
             .heading => |heading| {
                 try w.print("h{d}", .{heading.level});
                 if (heading.text.len > 0) try w.writeAll(": ");
-                try writePlain(w, heading.text);
+                try writeText(w, runs, heading.text);
                 if (heading.id) |id| try w.print(" {{{s}}}", .{id});
             },
             .horizontal_rule => try w.writeAll("hr"),
@@ -503,7 +742,7 @@ fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
             },
             .block_quote => |quote| {
                 try w.writeAll("quote\n");
-                try writeBlocks(w, quote.items, depth + 1);
+                try writeBlocks(w, quote.items, depth + 1, runs);
                 continue;
             },
             .list => |list| {
@@ -517,7 +756,7 @@ fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
                     try w.writeAll("item");
                     if (element.task) |done| try w.writeAll(if (done) " [x]" else " [ ]");
                     try w.writeByte('\n');
-                    try writeBlocks(w, element.children.items, depth + 2);
+                    try writeBlocks(w, element.children.items, depth + 2, runs);
                 }
                 continue;
             },
@@ -538,7 +777,7 @@ fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
                     try w.writeByte('|');
                     for (columns) |column| {
                         try w.writeByte(' ');
-                        try writePlain(w, if (row == 0) column.header else column.values[row - 1]);
+                        try writeText(w, runs, if (row == 0) column.header else column.values[row - 1]);
                         try w.writeAll(" |");
                     }
                     try w.writeByte('\n');
@@ -548,7 +787,7 @@ fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
             .footnote, .alert, .container => try w.writeAll(@tagName(node.*)),
         }
         try w.writeByte('\n');
-        if (node.* == .heading) try writeBlocks(w, node.heading.children.items, depth);
+        if (node.* == .heading) try writeBlocks(w, node.heading.children.items, depth, runs);
     }
 }
 
@@ -565,7 +804,28 @@ fn expectBlocks(cases: []const Case) !void {
         var out: std.Io.Writer.Allocating = .init(arena.allocator());
         try out.writer.print("read: {s}\n", .{text});
         const head = out.written().len;
-        try writeBlocks(&out.writer, nodes, 0);
+        try writeBlocks(&out.writer, nodes, 0, null);
+        const want = try std.mem.concat(arena.allocator(), u8, &.{ out.written()[0..head], expected });
+        try std.testing.expectEqualStrings(want, out.written());
+    }
+}
+
+/// Like `expectBlocks`, with the texts in runs, as `writeRuns` writes them, and the options of
+/// CommonMark with GitHub's extensions alone.
+fn expectRuns(cases: []const Case) !void {
+    return expectRunsWith(.{ .highlight_extension = false, .emoji_shortcodes = false, .heading_ids = false }, cases);
+}
+
+fn expectRunsWith(options: Options, cases: []const Case) !void {
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const text, const expected = case;
+        const nodes = try parse(arena.allocator(), text, options);
+        var out: std.Io.Writer.Allocating = .init(arena.allocator());
+        try out.writer.print("read: {s}\n", .{text});
+        const head = out.written().len;
+        try writeBlocks(&out.writer, nodes, 0, arena.allocator());
         const want = try std.mem.concat(arena.allocator(), u8, &.{ out.written()[0..head], expected });
         try std.testing.expectEqualStrings(want, out.written());
     }
@@ -804,37 +1064,46 @@ test "an HTML block knows its kind and whether what its kind ends at ends it" {
 }
 
 test "link reference definitions" {
-    try expectBlocks(&.{
-        .{ "[foo]: /url \"title\"\n\n[foo]", "def [foo]: /url \"title\"\np: [foo]\n" },
-        .{ "   [foo]: \n      /url  \n           'the title'  \n\n[foo]", "def [foo]: /url \"the title\"\np: [foo]\n" },
-        .{ "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]", "def [Foo bar]: my url \"title\"\np: [Foo bar]\n" },
+    try expectRuns(&.{
+        .{ "[foo]: /url \"title\"\n\n[foo]", "def [foo]: /url \"title\"\np: <a /url \"title\">foo</a>\n" },
+        .{
+            "   [foo]: \n      /url  \n           'the title'  \n\n[foo]",
+            "def [foo]: /url \"the title\"\np: <a /url \"the title\">foo</a>\n",
+        },
+        .{
+            "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]",
+            "def [Foo bar]: my url \"title\"\np: <a my url \"title\">Foo bar</a>\n",
+        },
         .{
             "[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]",
-            "def [foo]: /url \"\\ntitle\\nline1\\nline2\\n\"\np: [foo]\n",
+            "def [foo]: /url \"\\ntitle\\nline1\\nline2\\n\"\np: <a /url \"\ntitle\nline1\nline2\n\">foo</a>\n",
         },
         .{
             "[foo]: /url 'title\n\nwith blank line'\n\n[foo]",
             "p: [foo]: /url 'title\np: with blank line'\np: [foo]\n",
         },
-        .{ "[foo]:\n/url\n\n[foo]", "def [foo]: /url\np: [foo]\n" },
+        .{ "[foo]:\n/url\n\n[foo]", "def [foo]: /url\np: <a /url>foo</a>\n" },
         .{ "[foo]:\n\n[foo]", "p: [foo]:\np: [foo]\n" },
-        .{ "[foo]: <>\n\n[foo]", "def [foo]: \np: [foo]\n" },
-        .{ "[foo]: <bar>(baz)\n\n[foo]", "p: [foo]: <bar>(baz)\np: [foo]\n" },
-        .{ "[foo]: /url\\bar\\*baz \"foo\\\"bar\\baz\"", "def [foo]: /url\\bar\\*baz \"foo\\\"bar\\baz\"\n" },
+        .{ "[foo]: <>\n\n[foo]", "def [foo]: \np: <a >foo</a>\n" },
+        .{ "[foo]: <bar>(baz)\n\n[foo]", "p: [foo]: <h><bar></h>(baz)\np: [foo]\n" },
+        .{
+            "[foo]: /url\\bar\\*baz \"foo\\\"bar\\baz\"\n\n[foo]",
+            "def [foo]: /url\\bar*baz \"foo\"bar\\baz\"\np: <a /url\\bar*baz \"foo\"bar\\baz\">foo</a>\n",
+        },
         .{ "[foo]: /url \"title\" ok", "p: [foo]: /url \"title\" ok\n" },
         .{ "[foo]: /url\n\"title\" ok", "def [foo]: /url\np: \"title\" ok\n" },
         .{ "    [foo]: /url \"title\"\n\n[foo]", "code: [foo]: /url \"title\"\np: [foo]\n" },
         .{ "```\n[foo]: /url\n```\n\n[foo]", "code: [foo]: /url\np: [foo]\n" },
-        .{ "Foo\n[bar]: /baz\n\n[bar]", "p: Foo\\n[bar]: /baz\np: [bar]\n" },
-        .{ "# [Foo]\n[foo]: /url\n> bar", "h1: [Foo]\ndef [foo]: /url\nquote\n  p: bar\n" },
-        .{ "[foo]: /url\nbar\n===\n[foo]", "def [foo]: /url\nh1: bar\np: [foo]\n" },
-        .{ "[foo]: /url\n===\n[foo]", "def [foo]: /url\np: ===\\n[foo]\n" },
+        .{ "Foo\n[bar]: /baz\n\n[bar]", "p: Foo [bar]: /baz\np: [bar]\n" },
+        .{ "# [Foo]\n[foo]: /url\n> bar", "h1: <a /url>Foo</a>\ndef [foo]: /url\nquote\n  p: bar\n" },
+        .{ "[foo]: /url\nbar\n===\n[foo]", "def [foo]: /url\nh1: bar\np: <a /url>foo</a>\n" },
+        .{ "[foo]: /url\n===\n[foo]", "def [foo]: /url\np: === <a /url>foo</a>\n" },
         .{
             "[foo]: /foo-url \"foo\"\n[bar]: /bar-url\n  \"bar\"\n[baz]: /baz-url\n\n[foo],\n[bar],\n[baz]",
             "def [foo]: /foo-url \"foo\"\ndef [bar]: /bar-url \"bar\"\ndef [baz]: /baz-url\n" ++
-                "p: [foo],\\n[bar],\\n[baz]\n",
+                "p: <a /foo-url \"foo\">foo</a>, <a /bar-url \"bar\">bar</a>, <a /baz-url>baz</a>\n",
         },
-        .{ "[foo]\n\n> [foo]: /url", "p: [foo]\nquote\n  def [foo]: /url\n" },
+        .{ "[foo]\n\n> [foo]: /url", "p: <a /url>foo</a>\nquote\n  def [foo]: /url\n" },
         .{ "[a]: /u\n[b]: /v\nc", "def [a]: /u\ndef [b]: /v\np: c\n" },
         .{ "[x]:/u (t)", "def [x]: /u \"t\"\n" },
         .{ "[]: /url", "p: []: /url\n" },
@@ -854,7 +1123,7 @@ test "paragraphs and blank lines" {
         .{ "aaa\n             bbb\n                                       ccc", "p: aaa\\nbbb\\nccc\n" },
         .{ "   aaa\nbbb", "p: aaa\\nbbb\n" },
         .{ "    aaa\nbbb", "code: aaa\np: bbb\n" },
-        .{ "aaa     \nbbb     ", "p: aaa     \\nbbb\n" },
+        .{ "aaa     \nbbb     ", "p: aaa\\nbbb\n" },
         .{ "  \n\naaa\n  \n\n# aaa\n\n  ", "p: aaa\nh1: aaa\n" },
         .{ "a\r\nb\r\n\r\nc\rd", "p: a\\nb\np: c\\nd\n" },
         .{ "", "" },
@@ -1109,7 +1378,7 @@ test "tables" {
             "p: A | B\\n--- | --- | ---\\nC | D | E\\n--- | --- | ---\n",
         },
         .{ "a\\|b | c\n--- | ---", "table -,-\n  | a|b | c |\n" },
-        .{ "a\\\\|b | c\n--- | ---", "table -,-\n  | a\\|b | c |\n" },
+        .{ "a\\\\|b | c\n--- | ---", "table -,-\n  | a|b | c |\n" },
     });
 }
 
@@ -1298,7 +1567,7 @@ test "unclosed emphasis and emoji shortcodes are text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    for ([_][]const u8{ "*abc", "x _y", ":abc", "::", "***x**" }) |source| {
+    for ([_][]const u8{ "*abc", "x _y", ":abc", "::", "**x*y" }) |source| {
         const nodes = try parse(arena.allocator(), source, .{});
         try std.testing.expectEqual(@as(usize, 1), nodes.len);
         try expectTextContent(nodes[0], source);
@@ -1334,18 +1603,24 @@ test "out of memory while parsing is reported" {
     }
 }
 
-test "a paragraph's lines are its text, joined by line feeds" {
+test "a paragraph's lines are parted by soft and hard breaks" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
     const nodes = try parse(arena.allocator(), "one\n  two  \nthree  \n\nfour\r\nfive\r\n", .{});
     try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try expectDefaultText(nodes[0], "one\ntwo  \nthree");
-    try expectDefaultText(nodes[1], "four\nfive");
+    const first = nodes[0].text;
+    try std.testing.expectEqual(@as(usize, 5), first.len);
+    try std.testing.expectEqualStrings("one", first[0].default);
+    try std.testing.expect(first[1] == .soft_break);
+    try std.testing.expectEqualStrings("two", first[2].default);
+    try std.testing.expect(first[3] == .hard_break);
+    try std.testing.expectEqualStrings("three", first[4].default);
+    try std.testing.expect(nodes[1].text[1] == .soft_break);
 
     // Inlines run over the lines of a paragraph.
     const styled = try parse(arena.allocator(), "a **b\nc** d", .{});
-    try expectTextContentSections(styled[0].text[1].bold, "b\nc");
+    try std.testing.expect(styled[0].text[1].bold[1] == .soft_break);
 }
 
 test "leading inline backticks remain text nodes" {
@@ -1371,12 +1646,10 @@ test "inline emphasis concepts support asterisk and underscore markers" {
     const source = "*italic* _italic_ **bold** __bold__ ***both*** ___both___ ~~strike~~ ==mark== `code` :sparkles:\n";
     const nodes = try parse(arena.allocator(), source, .{});
     const sections = nodes[0].text;
-    try expectSectionTag(sections, .italic);
-    try std.testing.expectEqual(@as(usize, 2), countSectionTag(sections, .italic));
-    try expectSectionTag(sections, .bold);
+    // `***both***` is an italic that holds a bold.
+    try std.testing.expectEqual(@as(usize, 4), countSectionTag(sections, .italic));
     try std.testing.expectEqual(@as(usize, 2), countSectionTag(sections, .bold));
-    try expectSectionTag(sections, .bold_italic);
-    try std.testing.expectEqual(@as(usize, 2), countSectionTag(sections, .bold_italic));
+    try std.testing.expect(sections[8].italic[0] == .bold);
     try expectSectionTag(sections, .strike_through);
     try expectSectionTag(sections, .highlight);
     try expectSectionTag(sections, .code);
@@ -1501,6 +1774,550 @@ test "oversized block markers and list numbers remain safe" {
     try expectDefaultText(nodes[3], number[0 .. number.len - 1]);
 }
 
+// The inlines, on the examples of CommonMark 0.31.2's specification and GitHub's, the tests of
+// GitDesk's Markdown reader, which these come from.
+
+test "backslash escapes" {
+    try expectRuns(&.{
+        .{
+            "\\!\\\"\\#\\$\\%\\&\\'\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\{\\|\\}\\~",
+            "p: !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\n",
+        },
+        .{ "\\\t\\A\\a\\ \\3\\φ\\«", "p: \\\t\\A\\a\\ \\3\\φ\\«\n" },
+        .{
+            "\\*not emphasized*\n\\<br/> not a tag\n\\[not a link](/foo)\n\\`not code`\n1\\. not a list\n" ++
+                "\\* not a list\n\\# not a heading\n\\[foo]: /url \"not a reference\"\n\\&ouml; not a character entity",
+            "p: *not emphasized* <br/> not a tag [not a link](/foo) `not code` 1. not a list * not a list " ++
+                "# not a heading [foo]: /url \"not a reference\" &ouml; not a character entity\n",
+        },
+        .{ "\\\\*emphasis*", "p: \\<i>emphasis</i>\n" },
+        .{ "foo\\\nbar", "p: foo\nbar\n" },
+        .{ "`` \\[\\` ``", "p: <c>\\[\\`</c>\n" },
+        .{ "    \\[\\]", "code: \\[\\]\n" },
+        .{ "~~~\n\\[\\]\n~~~", "code: \\[\\]\n" },
+        .{ "<https://example.com?find=\\*>", "p: <a https://example.com?find=\\*>https://example.com?find=\\*</a>\n" },
+        .{ "<a href=\"/bar\\/)\">", "html: <a href=\"/bar\\/)\">\n" },
+        .{ "[foo](/bar\\* \"ti\\*tle\")", "p: <a /bar* \"ti*tle\">foo</a>\n" },
+        .{ "[foo]\n\n[foo]: /bar\\* \"ti\\*tle\"", "p: <a /bar* \"ti*tle\">foo</a>\ndef [foo]: /bar* \"ti*tle\"\n" },
+        .{ "``` foo\\+bar\nfoo\n```", "code(foo+bar): foo\n" },
+    });
+}
+
+test "entity and numeric character references" {
+    try expectRuns(&.{
+        .{ "&nbsp; &amp; &copy; &AElig; &Dcaron;", "p: \u{A0} & © Æ Ď\n" },
+        .{ "&frac34; &HilbertSpace; &DifferentialD; &ClockwiseContourIntegral; &ngE;", "p: ¾ ℋ ⅆ ∲ ≧̸\n" },
+        .{ "&#35; &#1234; &#992; &#0;", "p: # Ӓ Ϡ \u{FFFD}\n" },
+        .{ "&#X22; &#XD06; &#xcab;", "p: \" ആ ಫ\n" },
+        .{ "&nbsp &x; &#; &#x;\n&#87654321;\n&#abcdef0;\n&ThisIsNotDefined; &hi?;", "p: &nbsp &x; &#; &#x; " ++
+            "&#87654321; &#abcdef0; &ThisIsNotDefined; &hi?;\n" },
+        .{ "&copy", "p: &copy\n" },
+        .{ "&MadeUpEntity;", "p: &MadeUpEntity;\n" },
+        .{ "[foo](/f&ouml;&ouml; \"f&ouml;&ouml;\")", "p: <a /föö \"föö\">foo</a>\n" },
+        .{ "``` f&ouml;&ouml;\nfoo\n```", "code(föö): foo\n" },
+        .{ "`f&ouml;&ouml;`", "p: <c>f&ouml;&ouml;</c>\n" },
+        .{ "    f&ouml;f&ouml;", "code: f&ouml;f&ouml;\n" },
+        .{ "&#42;foo&#42;\n*foo*", "p: *foo* <i>foo</i>\n" },
+        .{ "&#42; foo\n\n* foo", "p: * foo\nlist * tight\n  item\n    p: foo\n" },
+        .{ "foo&#10;&#10;bar", "p: foo\n\nbar\n" },
+        .{ "&#9;foo", "p: \tfoo\n" },
+        .{ "[a](url &quot;tit&quot;)", "p: [a](url \"tit\")\n" },
+        .{ "[link](/f&amp;g)", "p: <a /f&g>link</a>\n" },
+    });
+}
+
+test "code spans" {
+    try expectRuns(&.{
+        .{ "`foo`", "p: <c>foo</c>\n" },
+        .{ "`` foo ` bar ``", "p: <c>foo ` bar</c>\n" },
+        .{ "` `` `", "p: <c>``</c>\n" },
+        .{ "`  ``  `", "p: <c> `` </c>\n" },
+        .{ "` a`", "p: <c> a</c>\n" },
+        .{ "` `\n`  `", "p: <c> </c> <c>  </c>\n" },
+        .{ "``\nfoo\nbar  \nbaz\n``", "p: <c>foo bar   baz</c>\n" },
+        .{ "``\nfoo \n``", "p: <c>foo </c>\n" },
+        .{ "`foo   bar \nbaz`", "p: <c>foo   bar  baz</c>\n" },
+        .{ "`foo\\`bar`", "p: <c>foo\\</c>bar`\n" },
+        .{ "``foo`bar``", "p: <c>foo`bar</c>\n" },
+        .{ "` foo `` bar `", "p: <c>foo `` bar</c>\n" },
+        .{ "*foo`*`", "p: *foo<c>*</c>\n" },
+        .{ "[not a `link](/foo`)", "p: [not a <c>link](/foo</c>)\n" },
+        .{ "`<a href=\"`\">`", "p: <c><a href=\"</c>\">`\n" },
+        .{ "<a href=\"`\">`", "p: <h><a href=\"`\"></h>`\n" },
+        .{ "`<https://foo.bar.`baz>`", "p: <c><https://foo.bar.</c>baz>`\n" },
+        .{ "<https://foo.bar.`baz>`", "p: <a https://foo.bar.`baz>https://foo.bar.`baz</a>`\n" },
+        .{ "```foo``", "p: ```foo``\n" },
+        .{ "`foo", "p: `foo\n" },
+        .{ "`foo``bar``", "p: `foo<c>bar</c>\n" },
+    });
+}
+
+test "emphasis and strong emphasis" {
+    try expectRuns(&.{
+        .{ "*foo bar*", "p: <i>foo bar</i>\n" },
+        .{ "a * foo bar*", "p: a * foo bar*\n" },
+        .{ "a*\"foo\"*", "p: a*\"foo\"*\n" },
+        .{ "a * b *", "p: a * b *\n" },
+        .{ "foo*bar*", "p: foo<i>bar</i>\n" },
+        .{ "5*6*78", "p: 5<i>6</i>78\n" },
+        .{ "_foo bar_", "p: <i>foo bar</i>\n" },
+        .{ "_ foo bar_", "p: _ foo bar_\n" },
+        .{ "a_\"foo\"_", "p: a_\"foo\"_\n" },
+        .{ "foo_bar_", "p: foo_bar_\n" },
+        .{ "5_6_78", "p: 5_6_78\n" },
+        .{ "пристаням_стремятся_", "p: пристаням_стремятся_\n" },
+        .{ "aa_\"bb\"_cc", "p: aa_\"bb\"_cc\n" },
+        .{ "foo-_(bar)_", "p: foo-<i>(bar)</i>\n" },
+        .{ "_foo*", "p: _foo*\n" },
+        .{ "*foo bar *", "p: *foo bar *\n" },
+        .{ "*foo bar\n*", "p: *foo bar *\n" },
+        .{ "*(*foo)", "p: *(*foo)\n" },
+        .{ "*(*foo*)*", "p: <i>(foo)</i>\n" },
+        .{ "*foo*bar", "p: <i>foo</i>bar\n" },
+        .{ "_foo bar _", "p: _foo bar _\n" },
+        .{ "_(_foo)", "p: _(_foo)\n" },
+        .{ "_(_foo_)_", "p: <i>(foo)</i>\n" },
+        .{ "_foo_bar", "p: _foo_bar\n" },
+        .{ "_пристаням_стремятся", "p: _пристаням_стремятся\n" },
+        .{ "_foo_bar_baz_", "p: <i>foo_bar_baz</i>\n" },
+        .{ "_(bar)_.", "p: <i>(bar)</i>.\n" },
+        .{ "**foo bar**", "p: <b>foo bar</b>\n" },
+        .{ "** foo bar**", "p: ** foo bar**\n" },
+        .{ "a**\"foo\"**", "p: a**\"foo\"**\n" },
+        .{ "foo**bar**", "p: foo<b>bar</b>\n" },
+        .{ "__foo bar__", "p: <b>foo bar</b>\n" },
+        .{ "__ foo bar__", "p: __ foo bar__\n" },
+        .{ "__\nfoo bar__", "p: __ foo bar__\n" },
+        .{ "a__\"foo\"__", "p: a__\"foo\"__\n" },
+        .{ "foo__bar__", "p: foo__bar__\n" },
+        .{ "5__6__78", "p: 5__6__78\n" },
+        .{ "__foo, __bar__, baz__", "p: <b>foo, bar, baz</b>\n" },
+        .{ "foo-__(bar)__", "p: foo-<b>(bar)</b>\n" },
+        .{ "**foo bar **", "p: **foo bar **\n" },
+        .{ "**(**foo)", "p: **(**foo)\n" },
+        .{ "*(**foo**)*", "p: <i>(</i><b><i>foo</i></b><i>)</i>\n" },
+        .{ "**foo \"*bar*\" foo**", "p: <b>foo \"</b><b><i>bar</i></b><b>\" foo</b>\n" },
+        .{ "**foo**bar", "p: <b>foo</b>bar\n" },
+        .{ "__foo bar __", "p: __foo bar __\n" },
+        .{ "__(__foo)", "p: __(__foo)\n" },
+        .{ "_(__foo__)_", "p: <i>(</i><b><i>foo</i></b><i>)</i>\n" },
+        .{ "__foo__bar", "p: __foo__bar\n" },
+        .{ "__foo__bar__baz__", "p: <b>foo__bar__baz</b>\n" },
+        .{ "__(bar)__.", "p: <b>(bar)</b>.\n" },
+        .{ "*foo [bar](/url)*", "p: <i>foo </i><a /url><i>bar</i></a>\n" },
+        .{ "*foo\nbar*", "p: <i>foo bar</i>\n" },
+        .{ "_foo __bar__ baz_", "p: <i>foo </i><b><i>bar</i></b><i> baz</i>\n" },
+        .{ "*foo *bar**", "p: <i>foo bar</i>\n" },
+        .{ "*foo**bar**baz*", "p: <i>foo</i><b><i>bar</i></b><i>baz</i>\n" },
+        .{ "*foo**bar*", "p: <i>foo**bar</i>\n" },
+        .{ "***foo** bar*", "p: <b><i>foo</i></b><i> bar</i>\n" },
+        .{ "*foo **bar***", "p: <i>foo </i><b><i>bar</i></b>\n" },
+        .{ "foo***bar***baz", "p: foo<b><i>bar</i></b>baz\n" },
+        .{ "foo******bar*********baz", "p: foo<b>bar</b>***baz\n" },
+        .{ "*foo **bar *baz* bim** bop*", "p: <i>foo </i><b><i>bar baz bim</i></b><i> bop</i>\n" },
+        .{ "** is not an empty emphasis", "p: ** is not an empty emphasis\n" },
+        .{ "**** is not an empty strong emphasis", "p: **** is not an empty strong emphasis\n" },
+        .{ "__foo _bar_ baz__", "p: <b>foo </b><b><i>bar</i></b><b> baz</b>\n" },
+        .{ "foo *\\**", "p: foo <i>*</i>\n" },
+        .{ "foo **\\***", "p: foo <b>*</b>\n" },
+        .{ "foo *_*", "p: foo <i>_</i>\n" },
+        .{ "**foo*", "p: *<i>foo</i>\n" },
+        .{ "*foo**", "p: <i>foo</i>*\n" },
+        .{ "***foo**", "p: *<b>foo</b>\n" },
+        .{ "****foo*", "p: ***<i>foo</i>\n" },
+        .{ "**foo***", "p: <b>foo</b>*\n" },
+        .{ "*foo****", "p: <i>foo</i>***\n" },
+        .{ "*[bar*](/url)", "p: *<a /url>bar*</a>\n" },
+        .{ "_foo [bar_](/url)", "p: _foo <a /url>bar_</a>\n" },
+        .{ "*<img src=\"foo\" title=\"*\"/>", "p: *<h><img src=\"foo\" title=\"*\"/></h>\n" },
+        .{ "**<a href=\"**\">", "p: **<h><a href=\"**\"></h>\n" },
+        .{ "*a `*`*", "p: <i>a </i><i><c>*</c></i>\n" },
+        .{ "_a `_`_", "p: <i>a </i><i><c>_</c></i>\n" },
+        .{ "**a<https://foo.bar/?q=**>", "p: **a<a https://foo.bar/?q=**>https://foo.bar/?q=**</a>\n" },
+    });
+}
+
+test "emphasis nests as CommonMark nests it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const nodes = try parse(arena.allocator(), "***a*** *b **c***", .{});
+    const sections = nodes[0].text;
+    try std.testing.expectEqualStrings("a", sections[0].italic[0].bold[0].default);
+    try std.testing.expectEqualStrings("b ", sections[2].italic[0].default);
+    try std.testing.expectEqualStrings("c", sections[2].italic[1].bold[0].default);
+}
+
+test "strikethrough" {
+    try expectRuns(&.{
+        .{ "~~Hi~~ Hello, ~there~ world!", "p: <s>Hi</s> Hello, <s>there</s> world!\n" },
+        .{ "This ~~has a\n\nnew paragraph~~.", "p: This ~~has a\np: new paragraph~~.\n" },
+        .{ "This will ~~~not~~~ strike.", "p: This will ~~~not~~~ strike.\n" },
+        .{ "**~~both~~**", "p: <b><s>both</s></b>\n" },
+        .{ "a ~ b", "p: a ~ b\n" },
+        .{ "~~a~ b~", "p: ~~a~ b~\n" },
+    });
+}
+
+test "links" {
+    try expectRuns(&.{
+        .{ "[link](/uri \"title\")", "p: <a /uri \"title\">link</a>\n" },
+        .{ "[link](/uri)", "p: <a /uri>link</a>\n" },
+        .{ "[](./target.md)", "p: \n" },
+        .{ "[link]()", "p: <a >link</a>\n" },
+        .{ "[link](<>)", "p: <a >link</a>\n" },
+        .{ "[]()", "p: \n" },
+        .{ "[link](/my uri)", "p: [link](/my uri)\n" },
+        .{ "[link](</my uri>)", "p: <a /my uri>link</a>\n" },
+        .{ "[link](foo\nbar)", "p: [link](foo bar)\n" },
+        .{ "[link](<foo\nbar>)", "p: [link](<h><foo\nbar></h>)\n" },
+        .{ "[a](<b)c>)", "p: <a b)c>a</a>\n" },
+        .{ "[link](<foo\\>)", "p: [link](<foo>)\n" },
+        .{ "[a](<b)c\n[a](<b)c>\n[a](<b>c)", "p: [a](<b)c [a](<b)c> [a](<h><b></h>c)\n" },
+        .{ "[link](\\(foo\\))", "p: <a (foo)>link</a>\n" },
+        .{ "[link](foo(and(bar)))", "p: <a foo(and(bar))>link</a>\n" },
+        .{ "[link](foo(and(bar))", "p: [link](foo(and(bar))\n" },
+        .{ "[link](foo\\(and\\(bar\\))", "p: <a foo(and(bar)>link</a>\n" },
+        .{ "[link](<foo(and(bar)>)", "p: <a foo(and(bar)>link</a>\n" },
+        .{ "[link](foo\\)\\:)", "p: <a foo):>link</a>\n" },
+        .{
+            "[link](#fragment)\n\n[link](https://example.com#fragment)",
+            "p: <a #fragment>link</a>\np: <a https://example.com#fragment>link</a>\n",
+        },
+        .{ "[link](foo\\bar)", "p: <a foo\\bar>link</a>\n" },
+        .{ "[link](foo%20b&auml;)", "p: <a foo%20bä>link</a>\n" },
+        .{ "[link](\"title\")", "p: <a \"title\">link</a>\n" },
+        .{
+            "[link](/url \"title\")\n[link](/url 'title')\n[link](/url (title))",
+            "p: <a /url \"title\">link</a> <a /url \"title\">link</a> <a /url \"title\">link</a>\n",
+        },
+        .{ "[link](/url \"title \\\"&quot;\")", "p: <a /url \"title \"\"\">link</a>\n" },
+        .{ "[link](/url\u{A0}\"title\")", "p: <a /url\u{A0}\"title\">link</a>\n" },
+        .{ "[link](/url \"title \"and\" title\")", "p: [link](/url \"title \"and\" title\")\n" },
+        .{ "[link](/url 'title \"and\" title')", "p: <a /url \"title \"and\" title\">link</a>\n" },
+        .{ "[link](   /uri\n  \"title\"  )", "p: <a /uri \"title\">link</a>\n" },
+        .{ "[link] (/uri)", "p: [link] (/uri)\n" },
+        .{ "[link [foo [bar]]](/uri)", "p: <a /uri>link [foo [bar]]</a>\n" },
+        .{ "[link] bar](/uri)", "p: [link] bar](/uri)\n" },
+        .{ "[link [bar](/uri)", "p: [link <a /uri>bar</a>\n" },
+        .{ "[link \\[bar](/uri)", "p: <a /uri>link [bar</a>\n" },
+        .{
+            "[link *foo **bar** `#`*](/uri)",
+            "p: <a /uri>link </a><a /uri><i>foo </i></a><a /uri><b><i>bar</i></b></a><a /uri><i> </i></a>" ++
+                "<a /uri><i><c>#</c></i></a>\n",
+        },
+        .{ "[![moon](moon.jpg)](/uri)", "p: <a /uri><img moon.jpg>moon</img></a>\n" },
+        .{ "[foo [bar](/uri)](/uri)", "p: [foo <a /uri>bar</a>](/uri)\n" },
+        .{
+            "[foo *[bar [baz](/uri)](/uri)*](/uri)",
+            "p: [foo <i>[bar </i><a /uri><i>baz</i></a><i>](/uri)</i>](/uri)\n",
+        },
+        .{
+            "![[[foo](uri1)](uri2)](uri3)",
+            "p: <img uri3>[</img><a uri1><img uri3>foo</img></a><img uri3>](uri2)</img>\n",
+        },
+        .{ "*[foo*](/uri)", "p: *<a /uri>foo*</a>\n" },
+        .{ "[foo *bar](baz*)", "p: <a baz*>foo *bar</a>\n" },
+        .{ "*foo [bar* baz]", "p: <i>foo [bar</i> baz]\n" },
+        .{ "[foo <bar attr=\"](baz)\">", "p: [foo <h><bar attr=\"](baz)\"></h>\n" },
+        .{ "[foo`](/uri)`", "p: [foo<c>](/uri)</c>\n" },
+        .{
+            "[foo<https://example.com/?search=](uri)>",
+            "p: [foo<a https://example.com/?search=](uri)>https://example.com/?search=](uri)</a>\n",
+        },
+    });
+}
+
+test "links by reference" {
+    try expectRuns(&.{
+        .{ "[foo][bar]\n\n[bar]: /url \"title\"", "p: <a /url \"title\">foo</a>\ndef [bar]: /url \"title\"\n" },
+        .{ "[link [foo [bar]]][ref]\n\n[ref]: /uri", "p: <a /uri>link [foo [bar]]</a>\ndef [ref]: /uri\n" },
+        .{ "[link \\[bar][ref]\n\n[ref]: /uri", "p: <a /uri>link [bar</a>\ndef [ref]: /uri\n" },
+        .{ "[foo [bar](/uri)][ref]\n\n[ref]: /uri", "p: [foo <a /uri>bar</a>]<a /uri>ref</a>\ndef [ref]: /uri\n" },
+        .{ "*[foo*][ref]\n\n[ref]: /uri", "p: *<a /uri>foo*</a>\ndef [ref]: /uri\n" },
+        .{ "[foo`][ref]`\n\n[ref]: /uri", "p: [foo<c>][ref]</c>\ndef [ref]: /uri\n" },
+        .{ "[foo][BaR]\n\n[bar]: /url \"title\"", "p: <a /url \"title\">foo</a>\ndef [bar]: /url \"title\"\n" },
+        .{ "[ẞ]\n\n[SS]: /url", "p: <a /url>ẞ</a>\ndef [SS]: /url\n" },
+        .{ "[Foo\n  bar]: /url\n\n[Baz][Foo bar]", "def [Foo\\nbar]: /url\np: <a /url>Baz</a>\n" },
+        .{ "[foo] [bar]\n\n[bar]: /url \"title\"", "p: [foo] <a /url \"title\">bar</a>\ndef [bar]: /url \"title\"\n" },
+        .{
+            "[foo]: /url1\n\n[foo]: /url2\n\n[bar][foo]",
+            "def [foo]: /url1\ndef [foo]: /url2\np: <a /url1>bar</a>\n",
+        },
+        .{ "[bar][foo\\!]\n\n[foo!]: /url", "p: [bar][foo!]\ndef [foo!]: /url\n" },
+        .{ "[foo][ref[]\n\n[ref[]: /uri", "p: [foo][ref[]\np: [ref[]: /uri\n" },
+        .{ "[foo][ref\\[]\n\n[ref\\[]: /uri", "p: <a /uri>foo</a>\ndef [ref\\[]: /uri\n" },
+        .{ "[foo][]\n\n[foo]: /url \"title\"", "p: <a /url \"title\">foo</a>\ndef [foo]: /url \"title\"\n" },
+        .{ "[*foo* bar][]\n\n[*foo* bar]: /url", "p: <a /url><i>foo</i></a><a /url> bar</a>\ndef [*foo* bar]: /url\n" },
+        .{ "[foo] \n[]\n\n[foo]: /url", "p: <a /url>foo</a> []\ndef [foo]: /url\n" },
+        .{
+            "[[*foo* bar]]\n\n[*foo* bar]: /url",
+            "p: [<a /url><i>foo</i></a><a /url> bar</a>]\ndef [*foo* bar]: /url\n",
+        },
+        .{ "[[bar [foo]\n\n[foo]: /url", "p: [[bar <a /url>foo</a>\ndef [foo]: /url\n" },
+        .{ "[foo] bar\n\n[foo]: /url", "p: <a /url>foo</a> bar\ndef [foo]: /url\n" },
+        .{ "\\[foo]\n\n[foo]: /url \"title\"", "p: [foo]\ndef [foo]: /url \"title\"\n" },
+        .{ "[foo*]: /url\n\n*[foo*]", "def [foo*]: /url\np: *<a /url>foo*</a>\n" },
+        .{ "[foo][bar]\n\n[foo]: /url1\n[bar]: /url2", "p: <a /url2>foo</a>\ndef [foo]: /url1\ndef [bar]: /url2\n" },
+        .{ "[foo][bar][baz]\n\n[baz]: /url", "p: [foo]<a /url>bar</a>\ndef [baz]: /url\n" },
+        .{
+            "[foo][bar][baz]\n\n[baz]: /url1\n[bar]: /url2",
+            "p: <a /url2>foo</a><a /url1>baz</a>\ndef [baz]: /url1\ndef [bar]: /url2\n",
+        },
+        .{
+            "[foo][bar][baz]\n\n[baz]: /url1\n[foo]: /url2",
+            "p: [foo]<a /url1>bar</a>\ndef [baz]: /url1\ndef [foo]: /url2\n",
+        },
+    });
+}
+
+test "images" {
+    try expectRuns(&.{
+        .{ "![foo](/url \"title\")", "p: <img /url \"title\">foo</img>\n" },
+        .{
+            "![foo *bar*][]\n\n[foo *bar*]: train.jpg \"train & tracks\"",
+            "p: <img train.jpg \"train & tracks\">foo </img><img train.jpg \"train & tracks\"><i>bar</i></img>\n" ++
+                "def [foo *bar*]: train.jpg \"train & tracks\"\n",
+        },
+        .{ "![foo ![bar](/url)](/url2)", "p: <img /url2>foo </img><img /url>bar</img>\n" },
+        .{ "![foo [bar](/url)](/url2)", "p: <img /url2>foo </img><a /url><img /url2>bar</img></a>\n" },
+        .{
+            "My ![foo bar](/path/to/train.jpg  \"title\"   )",
+            "p: My <img /path/to/train.jpg \"title\">foo bar</img>\n",
+        },
+        .{ "![](/url)", "p: \n" },
+        .{ "![foo]\n\n[foo]: /url", "p: <img /url>foo</img>\ndef [foo]: /url\n" },
+        .{ "!\\[foo]\n\n[foo]: /url", "p: ![foo]\ndef [foo]: /url\n" },
+        .{ "\\![foo]\n\n[foo]: /url", "p: !<a /url>foo</a>\ndef [foo]: /url\n" },
+    });
+}
+
+test "autolinks" {
+    try expectRuns(&.{
+        .{ "<http://foo.bar.baz>", "p: <a http://foo.bar.baz>http://foo.bar.baz</a>\n" },
+        .{
+            "<https://foo.bar.baz/test?q=hello&id=22&boolean>",
+            "p: <a https://foo.bar.baz/test?q=hello&id=22&boolean>https://foo.bar.baz/test?q=hello&id=22&boolean</a>\n",
+        },
+        .{ "<irc://foo.bar:2233/baz>", "p: <a irc://foo.bar:2233/baz>irc://foo.bar:2233/baz</a>\n" },
+        .{ "<MAILTO:FOO@BAR.BAZ>", "p: <a MAILTO:FOO@BAR.BAZ>MAILTO:FOO@BAR.BAZ</a>\n" },
+        .{ "<a+b+c:d>", "p: <a a+b+c:d>a+b+c:d</a>\n" },
+        .{ "<made-up-scheme://foo,bar>", "p: <a made-up-scheme://foo,bar>made-up-scheme://foo,bar</a>\n" },
+        .{ "<localhost:5001/foo>", "p: <a localhost:5001/foo>localhost:5001/foo</a>\n" },
+        .{ "<https://example.com/\\[\\>", "p: <a https://example.com/\\[\\>https://example.com/\\[\\</a>\n" },
+        .{ "<foo@bar.example.com>", "p: <a mailto:foo@bar.example.com>foo@bar.example.com</a>\n" },
+        .{
+            "<foo+special@Bar.baz-bar0.com>",
+            "p: <a mailto:foo+special@Bar.baz-bar0.com>foo+special@Bar.baz-bar0.com</a>\n",
+        },
+        .{ "<foo\\+@bar.example.com>", "p: <foo+@bar.example.com>\n" },
+        .{ "<>", "p: <>\n" },
+        .{ "< https://foo.bar >", "p: < <a https://foo.bar>https://foo.bar</a> >\n" },
+        .{ "<m:abc>", "p: <m:abc>\n" },
+        .{ "<foo.bar.baz>", "p: <foo.bar.baz>\n" },
+        .{ "<https://foo.bar/baz bim>", "p: <<a https://foo.bar/baz>https://foo.bar/baz</a> bim>\n" },
+        .{ "a < b", "p: a < b\n" },
+    });
+}
+
+test "raw HTML" {
+    try expectRuns(&.{
+        .{ "<a><bab><c2c>", "p: <h><a><bab><c2c></h>\n" },
+        .{ "<a/><b2/>", "p: <h><a/><b2/></h>\n" },
+        .{ "<a  /><b2\ndata=\"foo\" >", "p: <h><a  /><b2\ndata=\"foo\" ></h>\n" },
+        .{ "Foo <responsive-image src=\"foo.jpg\" />", "p: Foo <h><responsive-image src=\"foo.jpg\" /></h>\n" },
+        .{ "<33> <__>", "p: <33> <__>\n" },
+        .{ "<a h*#ref=\"hi\">", "p: <a h*#ref=\"hi\">\n" },
+        .{ "<a href=\"hi'> <a href=hi'>", "p: <a href=\"hi'> <a href=hi'>\n" },
+        .{ "< a><\nfoo><bar/ >\n<foo bar=baz\nbim!bop />", "p: < a>< foo><bar/ > <foo bar=baz bim!bop />\n" },
+        .{ "</a></foo >", "p: <h></a></foo ></h>\n" },
+        .{ "</a href=\"foo\">", "p: </a href=\"foo\">\n" },
+        .{
+            "foo <!-- this is a --\ncomment - with hyphens -->",
+            "p: foo <h><!-- this is a --\ncomment - with hyphens --></h>\n",
+        },
+        .{ "foo <!--> foo -->\n\nfoo <!---> foo -->", "p: foo <h><!--></h> foo -->\np: foo <h><!---></h> foo -->\n" },
+        .{ "foo <?php echo $a; ?>", "p: foo <h><?php echo $a; ?></h>\n" },
+        .{ "foo <!ELEMENT br EMPTY>", "p: foo <h><!ELEMENT br EMPTY></h>\n" },
+        .{ "foo <![CDATA[>&<]]>", "p: foo <h><![CDATA[>&<]]></h>\n" },
+        .{ "foo <a href=\"&ouml;\">", "p: foo <h><a href=\"&ouml;\"></h>\n" },
+        .{ "foo <a href=\"\\*\">", "p: foo <h><a href=\"\\*\"></h>\n" },
+        .{ "<a href=\"\\\"\">", "p: <a href=\"\"\">\n" },
+        .{ "a <b>bold</b> word", "p: a <h><b></h>bold<h></b></h> word\n" },
+    });
+}
+
+test "bare addresses" {
+    try expectRuns(&.{
+        .{ "www.commonmark.org", "p: <a http://www.commonmark.org>www.commonmark.org</a>\n" },
+        .{
+            "Visit www.commonmark.org/help for more information.",
+            "p: Visit <a http://www.commonmark.org/help>www.commonmark.org/help</a> for more information.\n",
+        },
+        .{
+            "Visit www.commonmark.org.\n\nVisit www.commonmark.org/a.b.",
+            "p: Visit <a http://www.commonmark.org>www.commonmark.org</a>.\n" ++
+                "p: Visit <a http://www.commonmark.org/a.b>www.commonmark.org/a.b</a>.\n",
+        },
+        .{
+            "www.google.com/search?q=Markup+(business)",
+            "p: <a http://www.google.com/search?q=Markup+(business)>www.google.com/search?q=Markup+(business)</a>\n",
+        },
+        .{
+            "www.google.com/search?q=Markup+(business)))",
+            "p: <a http://www.google.com/search?q=Markup+(business)>www.google.com/search?q=Markup+(business)</a>))\n",
+        },
+        .{
+            "(www.google.com/search?q=Markup+(business))",
+            "p: (<a http://www.google.com/search?q=Markup+(business)>www.google.com/search?q=Markup+(business)</a>)\n",
+        },
+        .{
+            "(www.google.com/search?q=Markup+(business)",
+            "p: (<a http://www.google.com/search?q=Markup+(business)>www.google.com/search?q=Markup+(business)</a>\n",
+        },
+        .{
+            "www.google.com/search?q=(business))+ok",
+            "p: <a http://www.google.com/search?q=(business))+ok>www.google.com/search?q=(business))+ok</a>\n",
+        },
+        .{
+            "www.google.com/search?q=commonmark&hl=en",
+            "p: <a http://www.google.com/search?q=commonmark&hl=en>www.google.com/search?q=commonmark&hl=en</a>\n",
+        },
+        .{
+            "www.google.com/search?q=commonmark&hl;",
+            "p: <a http://www.google.com/search?q=commonmark>www.google.com/search?q=commonmark</a>&hl;\n",
+        },
+        .{ "www.commonmark.org/he<lp", "p: <a http://www.commonmark.org/he>www.commonmark.org/he</a><lp\n" },
+        .{ "http://commonmark.org", "p: <a http://commonmark.org>http://commonmark.org</a>\n" },
+        .{
+            "(Visit https://encrypted.google.com/search?q=Markup+(business))",
+            "p: (Visit <a https://encrypted.google.com/search?q=Markup+(business)>" ++
+                "https://encrypted.google.com/search?q=Markup+(business)</a>)\n",
+        },
+        .{ "*https://a.example/x*", "p: <a https://a.example/x><i>https://a.example/x</i></a>\n" },
+        .{ "See https://a.example/x_y_z.", "p: See <a https://a.example/x_y_z>https://a.example/x_y_z</a>.\n" },
+        .{ "xhttps://a.example", "p: xhttps://a.example\n" },
+        .{ "`https://a.example`", "p: <c>https://a.example</c>\n" },
+        .{ "https://localhost:3000", "p: <a https://localhost:3000>https://localhost:3000</a>\n" },
+        .{
+            "HTTPS://a.example ftp://b.example",
+            "p: <a HTTPS://a.example>HTTPS://a.example</a> <a ftp://b.example>ftp://b.example</a>\n",
+        },
+        .{
+            "www.a_b.c.example www.example.a_b",
+            "p: <a http://www.a_b.c.example>www.a_b.c.example</a> www.example.a_b\n",
+        },
+        .{ "[https://a.example](https://b.example)", "p: <a https://b.example>https://a.example</a>\n" },
+        .{ "[see https://a.example](https://b.example)", "p: <a https://b.example>see https://a.example</a>\n" },
+        .{ "foo@bar.baz", "p: <a mailto:foo@bar.baz>foo@bar.baz</a>\n" },
+        .{ "hello@mail+xyz.example isn't valid", "p: hello@mail+xyz.example isn't valid\n" },
+        .{ "a.b-c_d@a.b", "p: <a mailto:a.b-c_d@a.b>a.b-c_d@a.b</a>\n" },
+        .{ "a.b-c_d@a.b.", "p: <a mailto:a.b-c_d@a.b>a.b-c_d@a.b</a>.\n" },
+        .{ "a.b-c_d@a.b- a.b-c_d@a.b_", "p: a.b-c_d@a.b- a.b-c_d@a.b_\n" },
+        .{ "mailto:foo@bar.baz", "p: <a mailto:foo@bar.baz>mailto:foo@bar.baz</a>\n" },
+        .{ "xmpp:foo@bar.baz/txt", "p: <a xmpp:foo@bar.baz/txt>xmpp:foo@bar.baz/txt</a>\n" },
+        .{ "[a@b.example](/u)", "p: <a /u>a@b.example</a>\n" },
+        .{ "Thanks @octocat", "p: Thanks @octocat\n" },
+    });
+}
+
+test "hard and soft line breaks" {
+    try expectRuns(&.{
+        .{ "foo  \nbaz", "p: foo\nbaz\n" },
+        .{ "foo\\\nbaz", "p: foo\nbaz\n" },
+        .{ "foo       \nbaz", "p: foo\nbaz\n" },
+        .{ "foo  \n     bar", "p: foo\nbar\n" },
+        .{ "foo\\\n     bar", "p: foo\nbar\n" },
+        .{ "*foo  \nbar*", "p: <i>foo\nbar</i>\n" },
+        .{ "*foo\\\nbar*", "p: <i>foo\nbar</i>\n" },
+        .{ "`code  \nspan`", "p: <c>code   span</c>\n" },
+        .{ "`code\\\nspan`", "p: <c>code\\ span</c>\n" },
+        .{ "<a href=\"foo  \nbar\">", "p: <h><a href=\"foo  \nbar\"></h>\n" },
+        .{ "foo\\", "p: foo\\\n" },
+        .{ "foo  ", "p: foo\n" },
+        .{ "### foo\\", "h3: foo\\\n" },
+        .{ "### foo  ", "h3: foo\n" },
+        .{ "foo\nbaz", "p: foo baz\n" },
+        .{ "foo \n baz", "p: foo baz\n" },
+    });
+}
+
+test "textual content and characters of every class" {
+    try expectRuns(&.{
+        .{ "hello $.;'there", "p: hello $.;'there\n" },
+        .{ "Foo χρῆν", "p: Foo χρῆν\n" },
+        .{ "Multiple     spaces", "p: Multiple     spaces\n" },
+        .{ "*a*\u{0E01}", "p: <i>a</i>\u{0E01}\n" },
+        .{ "*a*😀 and **b**!", "p: <i>a</i>😀 and <b>b</b>!\n" },
+        .{ "*é*", "p: <i>é</i>\n" },
+        .{ "a*\u{0E01}*b *€*", "p: a<i>\u{0E01}</i>b <i>€</i>\n" },
+        .{ "a\x00b", "p: a\u{FFFD}b\n" },
+    });
+}
+
+test "the inlines of a table's cells" {
+    try expectRuns(&.{
+        .{
+            "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |",
+            "table -\n  | f|oo |\n  | b <c>|</c> az |\n  | b <b>|</b> im |\n",
+        },
+        .{ "| a<br>b | `c<BR/>` |\n|---|---|", "table -,-\n  | a<h><br></h>b | <c>c<BR/></c> |\n" },
+        .{ "| [a](<br>) |\n| - |", "table -\n  | <a br>a</a> |\n" },
+    });
+}
+
+test "markdownz's own inlines are behind its options" {
+    try expectRunsWith(.{}, &.{
+        .{ "==mark== :smile: and :+1:", "p: <m>mark</m> <e>smile</e> and <e>+1</e>\n" },
+        .{ "a == b == c, ===x===, 10:30:00", "p: a == b == c, ===x===, 10:30:00\n" },
+        .{ "# Title {#custom}", "h1: Title {#custom}\n" },
+    });
+    try expectRunsWith(.{ .underline_extension = true }, &.{
+        .{ "__under__ **bold** ___both___", "p: <u>under</u> <b>bold</b> <i><u>both</u></i>\n" },
+    });
+    try expectRuns(&.{
+        .{ "==mark== :smile:", "p: ==mark== :smile:\n" },
+        .{ "# Title {custom}", "h1: Title {custom}\n" },
+    });
+}
+
+/// Checks that the sources of the sections of the first node's text are `expected`, and of the
+/// sections the first of them holds, where `nested` is.
+fn expectSectionSources(text: []const u8, expected: []const []const u8, nested: ?[]const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const nodes = try parse(arena.allocator(), text, .{});
+    const sections = switch (nodes[0].*) {
+        .text => |sections| sections,
+        .heading => |heading| heading.text,
+        .block_quote => |quote| quote.items[0].text,
+        .table => |columns| columns[0].values[0],
+        else => unreachable,
+    };
+    const sources = sourcesOf(sections);
+    try std.testing.expectEqual(expected.len, sources.len);
+    for (expected, sources) |want, source| try std.testing.expectEqualStrings(want, text[source.start..source.end]);
+    const inner = nested orelse return;
+    const held = switch (sections[0]) {
+        .bold, .italic => |held| held,
+        .link => |link| link.title,
+        else => unreachable,
+    };
+    const held_sources = sourcesOf(held);
+    try std.testing.expectEqual(inner.len, held_sources.len);
+    for (inner, held_sources) |want, source| try std.testing.expectEqualStrings(want, text[source.start..source.end]);
+}
+
+test "each section knows where it is in the source" {
+    try expectSectionSources("a *b* [c](d)\nnext `e`", &.{ "a ", "*b*", " ", "[c](d)", "\n", "next ", "`e`" }, null);
+    try expectSectionSources("**a \\* &amp; b**", &.{"**a \\* &amp; b**"}, &.{"a \\* &amp; b"});
+    try expectSectionSources("***a** b*", &.{"***a** b*"}, &.{ "**a**", " b" });
+    try expectSectionSources("[a *b*][r] x\n\n[r]: /u", &.{ "[a *b*][r]", " x" }, &.{ "a ", "*b*" });
+    try expectSectionSources("# x *y* {#id}", &.{ "x ", "*y*" }, null);
+    try expectSectionSources(">  a *b*\n> c  \n>d", &.{ "a ", "*b*", "\n", "c", "  \n", "d" }, null);
+    try expectSectionSources("| h |\n| - |\n| a\\|*b* |", &.{ "a\\|", "*b*" }, null);
+    try expectSectionSources("x www.a.example y@b.example", &.{ "x ", "www.a.example", " ", "y@b.example" }, null);
+}
+
 /// Fails only the allocation at `fail_index`. `std.testing.FailingAllocator`
 /// keeps failing after it, which hides a swallowed `error.OutOfMemory`.
 const FailOnceAllocator = struct {
@@ -1577,385 +2394,6 @@ fn countSectionTag(sections: []Node.Section, expected: std.meta.Tag(Node.Section
 
 test {
     _ = Blocks;
+    _ = Characters;
+    _ = Inlines;
 }
-
-/// The inlines of a paragraph, a heading or a table's cell.
-const Inlines = struct {
-    fn backtickRunLength(line: []const u8, start: usize) usize {
-        var end = start + 1;
-        while (end < line.len and line[end] == '`') : (end += 1) {}
-        return end - start;
-    }
-
-    fn findClosingBackticks(line: []const u8, start: usize, delimiter_len: usize) ?usize {
-        var index = start;
-        while (index < line.len) {
-            if (line[index] != '`') {
-                index += 1;
-                continue;
-            }
-            const run = backtickRunLength(line, index);
-            if (run == delimiter_len) return index;
-            index += run;
-        }
-        return null;
-    }
-
-    /// An emoji shortcode's name, like `smile` or `+1`: no spaces or
-    /// punctuation, so prose between two colons stays text.
-    fn isShortcodeName(text: []const u8) bool {
-        var has_alphanumeric = false;
-        for (text) |c| switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9' => has_alphanumeric = true,
-            '_', '+', '-' => {},
-            else => return false,
-        };
-        // So ":-:" and ":---:" stay text.
-        return has_alphanumeric;
-    }
-
-    fn delimiterRunLength(line: []const u8, start: usize) usize {
-        var end = start + 1;
-        while (end < line.len and line[end] == line[start]) : (end += 1) {}
-        return end - start;
-    }
-
-    /// Whether the `len` delimiter bytes at `start` can open a style: text
-    /// follows them, and `_` does not sit inside a word, so `2 * 3 * 4`,
-    /// `a == b` and `snake_case_name` stay text.
-    fn canOpenStyle(line: []const u8, start: usize, len: usize) bool {
-        const after = start + len;
-        if (after >= line.len or std.ascii.isWhitespace(line[after])) return false;
-        return line[start] != '_' or start == 0 or !std.ascii.isAlphanumeric(line[start - 1]);
-    }
-
-    /// Like `canOpenStyle`, mirrored: text precedes the delimiter, and `_`
-    /// is not followed by a word.
-    fn canCloseStyle(line: []const u8, start: usize, len: usize) bool {
-        if (start == 0 or std.ascii.isWhitespace(line[start - 1])) return false;
-        const after = start + len;
-        return line[start] != '_' or after >= line.len or !std.ascii.isAlphanumeric(line[after]);
-    }
-
-    /// The first `delimiter` at or after `from` that can close a style.
-    fn findClosingDelimiter(line: []const u8, from: usize, delimiter: []const u8) ?usize {
-        var index = from;
-        while (std.mem.findPos(u8, line, index, delimiter)) |found| {
-            if (canCloseStyle(line, found, delimiter.len)) return found;
-            index = found + 1;
-        }
-        return null;
-    }
-
-    fn makeDefaultSection(reader: *Reader) Node.Section {
-        return .{ .default = reader.io_reader.buffer[reader.start..reader.io_reader.seek] };
-    }
-
-    const ParseLinkSectionError = error{ InvalidMarkdownFile, OutOfMemory } || std.Io.Reader.Error;
-
-    fn parseLinkSection(
-        arena: std.mem.Allocator,
-        reader: *Reader,
-        as: enum(u1) { image, link },
-        options: Options,
-    ) ParseLinkSectionError!Node.Section {
-        const alt_text = try reader.takeBalanced('[', ']');
-        if (try reader.io_reader.takeByte() != '(') return error.InvalidMarkdownFile;
-        const contents = try reader.takeBalanced('(', ')');
-        const content = switch (options.mode) {
-            .loose => std.mem.trim(u8, contents, " \t"),
-            .strict => strict: {
-                if (!std.mem.eql(u8, contents, std.mem.trim(u8, contents, " \t"))) return error.InvalidMarkdownFile;
-                break :strict contents;
-            },
-        };
-        if (content.len == 0) return error.InvalidMarkdownFile;
-
-        const separator = std.mem.indexOfAny(u8, content, " \t");
-        const url = if (separator) |index| content[0..index] else content;
-        if (url.len == 0) return error.InvalidMarkdownFile;
-        const hover_text = if (separator) |index| hover: {
-            const rest = std.mem.trim(u8, content[index..], " \t");
-            if (rest.len == 0) break :hover &.{};
-            if (rest.len < 2 or rest[0] != '"' or rest[rest.len - 1] != '"') return error.InvalidMarkdownFile;
-            break :hover rest[1 .. rest.len - 1];
-        } else &.{};
-
-        const section: Node.Section = switch (as) {
-            .image => .{
-                .image = .{
-                    .alt_text = try parseLineText(arena, alt_text, options),
-                    .hover_text = hover_text,
-                    .path = url,
-                    .size = null,
-                },
-            },
-            .link => .{
-                .link = .{
-                    .title = try parseLineText(arena, alt_text, options),
-                    .hover_text = hover_text,
-                    .url = url,
-                },
-            },
-        };
-        // Only commit the consumed bytes once nothing can fail anymore.
-        reader.start = reader.io_reader.seek;
-        return section;
-    }
-
-    const Reader = struct {
-        start: usize,
-        io_reader: std.Io.Reader,
-
-        pub fn init(buffer: []const u8) Reader {
-            return .{
-                .start = 0,
-                .io_reader = .fixed(buffer),
-            };
-        }
-
-        pub fn isBlank(self: *Reader) !bool {
-            return std.ascii.isWhitespace(try self.io_reader.peekByte());
-        }
-
-        pub fn skipBlank(self: *Reader) !void {
-            while (try self.isBlank()) {
-                self.io_reader.seek += 1;
-            }
-        }
-
-        pub fn skip(self: *Reader, n: usize) void {
-            self.start += n;
-        }
-
-        pub fn toss(self: *Reader, n: usize) void {
-            std.debug.assert(self.io_reader.seek + n <= self.io_reader.end);
-            self.io_reader.toss(n);
-            self.start = self.io_reader.seek;
-        }
-
-        pub fn peekInclusive(self: *Reader, needle: []const u8) ![]u8 {
-            const contents = self.io_reader.buffer[0..self.io_reader.end];
-            const seek = self.io_reader.seek;
-
-            if (std.mem.findPos(u8, contents, seek, needle)) |end| {
-                @branchHint(.likely);
-                return contents[seek .. end + needle.len];
-            }
-
-            return error.EndOfStream;
-        }
-
-        pub fn peekExclusive(self: *Reader, needle: []const u8) ![]u8 {
-            const result = try self.peekInclusive(needle);
-            return result[0 .. result.len - needle.len];
-        }
-
-        pub fn takeExclusive(self: *Reader, needle: []const u8) ![]u8 {
-            const result = try self.peekExclusive(needle);
-            self.io_reader.toss(result.len);
-            return result;
-        }
-
-        /// The bytes up to the `close` that balances an already consumed
-        /// `open`, consuming that `close`. Fails when it is missing.
-        pub fn takeBalanced(self: *Reader, open: u8, close: u8) error{EndOfStream}![]u8 {
-            const contents = self.io_reader.buffer[self.io_reader.seek..self.io_reader.end];
-            var depth: usize = 0;
-            for (contents, 0..) |byte, index| {
-                if (byte == open) {
-                    depth += 1;
-                } else if (byte == close) {
-                    if (depth == 0) {
-                        self.io_reader.toss(index + 1);
-                        return contents[0..index];
-                    }
-                    depth -= 1;
-                }
-            }
-            return error.EndOfStream;
-        }
-
-        pub fn take(self: *Reader, end: usize) []u8 {
-            const slice = self.io_reader.buffer[self.start..end];
-            self.start = end;
-            return slice;
-        }
-    };
-
-    fn parseLineText(arena: std.mem.Allocator, line: []const u8, options: Options) ![]Node.Section {
-        var arr: std.ArrayList(Node.Section) = try .initCapacity(arena, 2);
-        errdefer arr.deinit(arena);
-
-        var reader: Reader = .init(line);
-
-        // Maybe empty line should error?
-        loop: switch (reader.io_reader.takeByte() catch return &.{}) {
-            '!' => {
-                const section_start = reader.start;
-                const next_byte = reader.io_reader.takeByte() catch {
-                    try arr.append(arena, makeDefaultSection(&reader));
-                    break :loop;
-                };
-
-                if (next_byte != '[') continue :loop next_byte;
-                const seek_pos = reader.io_reader.seek;
-
-                const section = parseLinkSection(arena, &reader, .image, options) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    reader.io_reader.seek = seek_pos;
-                    const next_byte_inner = reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                    continue :loop next_byte_inner;
-                };
-
-                if (section_start != seek_pos - 2) {
-                    try arr.append(arena, .{ .default = reader.io_reader.buffer[section_start .. seek_pos - 2] });
-                }
-                try arr.append(arena, section);
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            '[' => {
-                const section_start = reader.start;
-                const seek_pos = reader.io_reader.seek;
-
-                const section = parseLinkSection(arena, &reader, .link, options) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    reader.io_reader.seek = seek_pos;
-                    const next_byte_inner = reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                    continue :loop next_byte_inner;
-                };
-
-                if (section_start != seek_pos - 1) {
-                    try arr.append(arena, .{ .default = reader.io_reader.buffer[section_start .. seek_pos - 1] });
-                }
-                try arr.append(arena, section);
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            '=', '~' => |c| {
-                const opening_start = reader.io_reader.seek - 1;
-                const delimiter_len = delimiterRunLength(line, opening_start);
-                const content_start = opening_start + delimiter_len;
-                const closing = if (delimiter_len == 2 and canOpenStyle(line, opening_start, 2))
-                    findClosingDelimiter(line, content_start, line[opening_start..content_start])
-                else
-                    null;
-                const end = closing orelse {
-                    reader.io_reader.seek = content_start;
-                    continue :loop reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                };
-
-                if (reader.start != opening_start) {
-                    try arr.append(arena, .{ .default = line[reader.start..opening_start] });
-                }
-
-                const nested = try parseLineText(arena, line[content_start..end], options);
-                try arr.append(arena, if (c == '=') .{ .highlight = nested } else .{ .strike_through = nested });
-
-                reader.io_reader.seek = end + 2;
-                reader.start = reader.io_reader.seek;
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            '`' => {
-                const opening_start = reader.io_reader.seek - 1;
-                const delimiter_len = backtickRunLength(line, opening_start);
-                const content_start = opening_start + delimiter_len;
-                const closing = findClosingBackticks(line, content_start, delimiter_len) orelse {
-                    reader.io_reader.seek = content_start;
-                    continue :loop reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                };
-
-                if (reader.start != opening_start) {
-                    try arr.append(arena, .{ .default = reader.io_reader.buffer[reader.start..opening_start] });
-                }
-                try arr.append(arena, .{ .code = line[content_start..closing] });
-                reader.io_reader.seek = closing + delimiter_len;
-                reader.start = reader.io_reader.seek;
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            ':' => {
-                const seek_pos = reader.io_reader.seek;
-                const text: []const u8 = reader.takeExclusive(":") catch "";
-                const buffer = reader.io_reader.buffer[0..reader.io_reader.end];
-                // At word boundaries, so "10:30:00" stays text.
-                const after = reader.io_reader.seek + 1;
-                const bounded = (seek_pos < 2 or !std.ascii.isAlphanumeric(buffer[seek_pos - 2])) and
-                    (after >= buffer.len or !std.ascii.isAlphanumeric(buffer[after]));
-                if (!bounded or !isShortcodeName(text)) {
-                    // Prose with two colons on a line ("Note: see https://..."):
-                    // the first stays text and the scan resumes after it.
-                    reader.io_reader.seek = seek_pos;
-                    const next_byte_inner = reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                    continue :loop next_byte_inner;
-                }
-
-                if (reader.start != seek_pos - 1) {
-                    try arr.append(arena, .{ .default = reader.take(seek_pos - 1) });
-                }
-
-                try arr.append(arena, .{ .emoji_shortcode = text });
-
-                reader.toss(1);
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            '*', '_' => |c| {
-                const opening_start = reader.io_reader.seek - 1;
-                const delimiter_len = @min(delimiterRunLength(line, opening_start), 3);
-                const content_start = opening_start + delimiter_len;
-                const closing = if (canOpenStyle(line, opening_start, delimiter_len))
-                    findClosingDelimiter(line, content_start, line[opening_start..content_start])
-                else
-                    null;
-                var end = closing orelse {
-                    reader.io_reader.seek = content_start;
-                    continue :loop reader.io_reader.takeByte() catch {
-                        try arr.append(arena, makeDefaultSection(&reader));
-                        break :loop;
-                    };
-                };
-                // In a closing `***` the last two close this, the first an inner italic.
-                if (delimiter_len == 2 and end + 2 < line.len and line[end + 2] == c) end += 1;
-
-                if (reader.start != opening_start) {
-                    try arr.append(arena, .{ .default = line[reader.start..opening_start] });
-                }
-
-                const nested = try parseLineText(arena, line[content_start..end], options);
-                try arr.append(arena, switch (delimiter_len) {
-                    1 => .{ .italic = nested },
-                    2 => if (options.underline_extension and c == '_')
-                        .{ .underline = nested }
-                    else
-                        .{ .bold = nested },
-                    else => .{ .bold_italic = nested },
-                });
-
-                reader.io_reader.seek = end + delimiter_len;
-                reader.start = reader.io_reader.seek;
-                continue :loop reader.io_reader.takeByte() catch break :loop;
-            },
-            else => {
-                continue :loop reader.io_reader.takeByte() catch {
-                    try arr.append(arena, .{ .default = reader.io_reader.buffer[reader.start..] });
-                    break :loop;
-                };
-            },
-        }
-
-        return arr.toOwnedSlice(arena);
-    }
-};

@@ -257,7 +257,7 @@ const Builder = struct {
         link: ?[]const u8,
     ) !void {
         for (sections) |section| switch (section) {
-            // The line feeds of a paragraph's text wrap as spaces do.
+            // A line feed in a text, which a reference to one makes, wraps as a space does.
             .default => |text| {
                 var lines = std.mem.splitScalar(u8, text, '\n');
                 var first = true;
@@ -280,12 +280,6 @@ const Builder = struct {
             },
             .italic => |nested| {
                 var style = base_style;
-                style.italic = true;
-                try self.appendSections(spans, nested, style, link);
-            },
-            .bold_italic => |nested| {
-                var style = base_style;
-                style.bold = true;
                 style.italic = true;
                 try self.appendSections(spans, nested, style, link);
             },
@@ -324,6 +318,10 @@ const Builder = struct {
             .subscript => |nested| try self.appendSections(spans, nested, base_style, link),
             .superscript => |nested| try self.appendSections(spans, nested, base_style, link),
             .typographic => |text| try spans.append(self.allocator, .{ .text = text, .style = base_style, .link = link }),
+            // What raw HTML would draw is not known: it is drawn as written.
+            .html => |text| try spans.append(self.allocator, .{ .text = text, .style = .{ .dim = true }, .link = link }),
+            .soft_break => try spans.append(self.allocator, .{ .text = " ", .style = base_style, .link = link }),
+            .hard_break => try spans.append(self.allocator, .{ .text = "\n", .style = base_style, .link = link }),
         };
     }
 
@@ -1633,7 +1631,8 @@ test "renderText parses with the parse options" {
 test "link urls cannot inject escape sequences" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const nodes = try markdown.parse(arena.allocator(), "[x](http://a\x1b]0;title\x07\u{9c}b)", .{});
+    // A destination in angle brackets may hold control characters.
+    const nodes = try markdown.parse(arena.allocator(), "[x](<http://a\x1b]0;title\x07\u{9c}b>)", .{});
     const output = try renderAlloc(std.testing.allocator, nodes, .{});
     defer std.testing.allocator.free(output);
     try std.testing.expect(std.mem.indexOf(u8, output, "http://a%1B]0;title%07%C2%9Cb\x1b\\") != null);

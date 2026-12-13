@@ -95,7 +95,10 @@ fn graphNeedsUpdate(cached: ?*const CachedGraph, source_hash: u64, source_len: u
 
 fn parserOptionsHash(options: Parser.Options) u8 {
     return @backingInt(options.mode) |
-        (@as(u8, @intFromBool(options.underline_extension)) << 1);
+        (@as(u8, @intFromBool(options.underline_extension)) << 1) |
+        (@as(u8, @intFromBool(options.highlight_extension)) << 2) |
+        (@as(u8, @intFromBool(options.emoji_shortcodes)) << 3) |
+        (@as(u8, @intFromBool(options.heading_ids)) << 4);
 }
 
 test "parser options participate in graph cache identity" {
@@ -475,7 +478,7 @@ pub const Renderer = struct {
     ) void {
         for (sections) |section| {
             switch (section) {
-                // The line feeds of a paragraph's text wrap as spaces do.
+                // A line feed in a text, which a reference to one makes, wraps as a space does.
                 .default => |text| {
                     var lines = std.mem.splitScalar(u8, text, '\n');
                     var first = true;
@@ -490,9 +493,10 @@ pub const Renderer = struct {
                 .italic => |sec| {
                     iterateSections(tl, dvui_opts.override(.{ .font = dvui_opts.font.?.withStyle(.italic) }), sec, url, options);
                 },
-                .bold_italic => |sec| {
-                    iterateSections(tl, dvui_opts.override(.{ .font = dvui_opts.font.?.withWeight(.bold).withStyle(.italic) }), sec, url, options);
-                },
+                .soft_break => addText(tl, " ", url, dvui_opts),
+                .hard_break => addText(tl, "\n", url, dvui_opts),
+                // What raw HTML would draw is not known: it is drawn as written.
+                .html => |text| addText(tl, text, url, dvui_opts),
                 .underline => |sec| {
                     iterateSections(tl, dvui_opts.override(.{ .font = dvui_opts.font.?.withUnderline(.{}) }), sec, url, options);
                 },

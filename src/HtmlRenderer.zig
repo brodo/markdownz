@@ -188,7 +188,10 @@ fn renderSections(writer: *std.Io.Writer, sections: []const markdown.Node.Sectio
             try writeEscaped(writer, text, .text);
             try writer.writeAll("</code>");
         },
-        .bold_italic => |nested| try renderWrapped(writer, "<strong><em>", nested, "</em></strong>"),
+        // Escaped, as an HTML block is: the renderer passes no raw HTML through.
+        .html => |text| try writeEscaped(writer, text, .text),
+        .soft_break => try writer.writeByte('\n'),
+        .hard_break => try writer.writeAll("<br>\n"),
         .bold => |nested| try renderWrapped(writer, "<strong>", nested, "</strong>"),
         .italic => |nested| try renderWrapped(writer, "<em>", nested, "</em>"),
         .underline => |nested| try renderWrapped(writer, "<u>", nested, "</u>"),
@@ -240,8 +243,9 @@ fn renderWrapped(writer: *std.Io.Writer, open: []const u8, sections: []const mar
 
 fn renderPlainSections(writer: *std.Io.Writer, sections: []const markdown.Node.Section) std.Io.Writer.Error!void {
     for (sections) |section| switch (section) {
-        .default, .code, .emoji_shortcode, .typographic => |text| try writeEscaped(writer, text, .attribute),
-        .bold_italic, .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| try renderPlainSections(writer, nested),
+        .default, .code, .emoji_shortcode, .typographic, .html => |text| try writeEscaped(writer, text, .attribute),
+        .soft_break, .hard_break => try writer.writeByte('\n'),
+        .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| try renderPlainSections(writer, nested),
         .link => |link| try renderPlainSections(writer, link.title),
         .image => |image| try renderPlainSections(writer, image.alt_text),
     };
@@ -357,7 +361,9 @@ test "all inline concepts render recursively" {
     var sections = [_]markdown.Node.Section{
         .{ .bold = &plain },
         .{ .italic = &plain },
-        .{ .bold_italic = &plain },
+        .{ .html = "<b>" },
+        .soft_break,
+        .hard_break,
         .{ .underline = &plain },
         .{ .strike_through = &plain },
         .{ .highlight = &plain },
@@ -373,7 +379,7 @@ test "all inline concepts render recursively" {
     const html = try renderAlloc(std.testing.allocator, &.{&node}, .{ .document = false });
     defer std.testing.allocator.free(html);
 
-    inline for (.{ "<strong>&lt;&amp;</strong>", "<em>&lt;&amp;</em>", "<strong><em>&lt;&amp;</em></strong>", "<u>&lt;&amp;</u>", "<del>&lt;&amp;</del>", "<mark>&lt;&amp;</mark>", "<sub>&lt;&amp;</sub>", "<sup>&lt;&amp;</sup>", "<code>&lt;&amp;</code>", ":sparkles:", "\xc2\xa9" }) |expected| try expectContains(html, expected);
+    inline for (.{ "<strong>&lt;&amp;</strong>", "<em>&lt;&amp;</em>", "&lt;b&gt;\n<br>\n", "<u>&lt;&amp;</u>", "<del>&lt;&amp;</del>", "<mark>&lt;&amp;</mark>", "<sub>&lt;&amp;</sub>", "<sup>&lt;&amp;</sup>", "<code>&lt;&amp;</code>", ":sparkles:", "\xc2\xa9" }) |expected| try expectContains(html, expected);
     try expectContains(html, "<a href=\"/a?x=1&amp;y=&quot;2&quot;\" title=\"a&#39;b\">&lt;&amp;</a>");
     try expectContains(html, "<img src=\"x&amp;&quot;.png\" alt=\"&lt;&amp;\" title=\"preview\" width=\"10\" height=\"20\">");
 }

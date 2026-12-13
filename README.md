@@ -68,6 +68,9 @@ Parser options:
 const options: markdown.Options = .{
     .mode = .loose,
     .underline_extension = true,
+    .highlight_extension = true,
+    .emoji_shortcodes = true,
+    .heading_ids = true,
 };
 ```
 
@@ -144,14 +147,23 @@ tables and task lists of [GitHub Flavored Markdown](https://github.github.com/gf
 Each node knows where it starts and ends in the text it was read from (`sourceOf`,
 `elementSourceOf`).
 
-Inlines:
+Inlines are read as CommonMark 0.31.2 reads them too, with GitHub's strikethrough and
+autolinks as cmark-gfm reads them:
 
-- Bold, italic, bold-italic, underline, strikethrough, highlight, and inline code
-- Links, images, hover text, and emoji shortcodes
+- Backslash escapes, and entity and numeric character references
+- Code spans
+- Emphasis and strong emphasis by CommonMark's delimiter runs, nested as it nests them
+- Strikethrough between one tilde or two
+- Links and images, inline and by reference (full, collapsed and shortcut), with titles
+- Autolinks (`<https://…>`, `<a@b.c>`), and bare addresses (`www.…`, `https://…`, `a@b.c`)
+- Raw HTML, kept as written
+- Hard and soft line breaks
 
-Automatic URLs, raw HTML, entities, general backslash escapes and links to reference definitions
-are not implemented. Markdown marker detection is currently ASCII-oriented, while UTF-8 content
-is preserved.
+The source of each inline is given by `sourcesOf`. markdownz's own inlines are options:
+highlight (`==text==`, `highlight_extension`) and emoji shortcodes (`:name:`,
+`emoji_shortcodes`) are on by default, underline (`__text__`, `underline_extension`) is off, and
+`heading_ids` takes custom IDs on ATX headings. With the first two off, inlines are read as
+CommonMark with GitHub's extensions.
 
 ## Examples
 
