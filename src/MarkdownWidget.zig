@@ -396,7 +396,7 @@ pub const Renderer = struct {
 
     fn tableGravity(alignment: Parser.Node.Column.Alignment) f32 {
         return switch (alignment) {
-            .left => 0,
+            .none, .left => 0,
             .center => 0.5,
             .right => 1,
         };

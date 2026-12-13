@@ -90,7 +90,8 @@ pub const Node = union(enum) {
         header: []Section,
         values: [][]Section,
 
-        pub const Alignment = enum { left, right, center };
+        /// `none` for a delimiter cell without a colon, like `---`.
+        pub const Alignment = enum { none, left, right, center };
     };
 };
 
@@ -668,6 +669,22 @@ test "table rows pad missing cells and ignore extra cells" {
     try expectDefaultSection(columns[1].values[1], "value");
 }
 
+test "a delimiter cell is one hyphen or more, and without a colon has no alignment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const nodes = try parse(arena.allocator(), "| a | b | c | d |\n| - | :- | -: | :-: |\n", .{});
+    try std.testing.expect(nodes[0].* == .table);
+    const columns = nodes[0].table;
+    try std.testing.expectEqual(.none, columns[0].alignment);
+    try std.testing.expectEqual(.left, columns[1].alignment);
+    try std.testing.expectEqual(.right, columns[2].alignment);
+    try std.testing.expectEqual(.center, columns[3].alignment);
+
+    const heading = try parse(arena.allocator(), "| a |\n---\n", .{});
+    try std.testing.expect(heading[0].* == .heading);
+}
+
 test "a non-table line ends table body parsing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -751,10 +768,10 @@ test "invalid table delimiters remain text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const too_short = try parse(arena.allocator(), "A | B\n-- | ---\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), too_short.len);
-    try expectTextContent(too_short[0], "A | B");
-    try expectTextContent(too_short[1], "-- | ---");
+    const not_hyphens = try parse(arena.allocator(), "A | B\n-:- | ---\n", .{});
+    try std.testing.expectEqual(@as(usize, 2), not_hyphens.len);
+    try expectTextContent(not_hyphens[0], "A | B");
+    try expectTextContent(not_hyphens[1], "-:- | ---");
 
     const wrong_count = try parse(arena.allocator(), "A | B\n--- | --- | ---\n", .{});
     try std.testing.expectEqual(@as(usize, 2), wrong_count.len);
@@ -1059,6 +1076,8 @@ const Context = struct {
         if (previous_node.* != .text) return false;
         const header_line = ctx.previous_line orelse return false;
         if (!containsTablePipe(header_line)) return false;
+        // So a line of hyphens alone under a row stays a setext underline or a rule.
+        if (!containsTablePipe(delimiter_line)) return false;
 
         const headers = try splitTableRow(arena, header_line);
         const delimiters = try splitTableRow(arena, delimiter_line);
@@ -1205,13 +1224,18 @@ const Context = struct {
         return cells.toOwnedSlice(arena);
     }
 
+    /// A delimiter cell of GitHub's tables: one hyphen or more, with an optional colon on
+    /// either side.
     fn parseTableAlignment(cell: []const u8) ?Node.Column.Alignment {
-        if (cell.len < 3) return null;
+        if (cell.len == 0) return null;
         const left = cell[0] == ':';
-        const right = cell[cell.len - 1] == ':';
+        const right = cell.len > 1 and cell[cell.len - 1] == ':';
         const dashes = cell[@intFromBool(left) .. cell.len - @intFromBool(right)];
-        if (dashes.len < 3 or !std.mem.allEqual(u8, dashes, '-')) return null;
-        return if (left and right) .center else if (right) .right else .left;
+        if (dashes.len == 0 or !std.mem.allEqual(u8, dashes, '-')) return null;
+        if (left and right) return .center;
+        if (right) return .right;
+        if (left) return .left;
+        return .none;
     }
 
     fn startsBlock(line: []const u8) bool {

@@ -1215,7 +1215,7 @@ fn tableTextOffset(width: u16, spans: []const Span, alignment: markdown.Node.Col
         fn softWrap(_: *@This(), _: usize) void {}
         fn checkpoint(_: *@This(), _: WrapCursor) void {}
     };
-    if (alignment == .left) return 0;
+    if (alignment == .left or alignment == .none) return 0;
     var extent: Extent = .{};
     _ = wrap(spans, width, measure, .{}, &extent);
     if (extent.multiline) return 0;

@@ -188,6 +188,7 @@ fn renderTable(writer: *std.Io.Writer, columns: []const markdown.Node.Column) !v
 }
 
 fn writeTableCellStart(writer: *std.Io.Writer, tag: []const u8, alignment: markdown.Node.Column.Alignment) !void {
+    if (alignment == .none) return writer.print("<{s}>", .{tag});
     try writer.print("<{s} style=\"text-align: {s}\">", .{ tag, @tagName(alignment) });
 }
 
@@ -325,6 +326,17 @@ test "headings blocks lists quotes code and tables" {
     try expectContains(html, "<pre><code class=\"language-zig\">&lt;tag&gt;&amp;</code></pre>");
     try expectContains(html, "<th style=\"text-align: left\">Name</th>");
     try expectContains(html, "<td style=\"text-align: right\">right</td>");
+}
+
+test "a column without alignment has no style" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const nodes = try markdown.parse(arena.allocator(), "A | B\n- | :-\na | b\n", .{});
+    const html = try renderAlloc(std.testing.allocator, nodes, .{ .document = false });
+    defer std.testing.allocator.free(html);
+
+    try expectContains(html, "<th>A</th>");
+    try expectContains(html, "<td style=\"text-align: left\">b</td>");
 }
 
 test "all inline concepts render recursively" {
