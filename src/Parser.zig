@@ -907,6 +907,55 @@ test "the seventh kind of HTML block can't interrupt a paragraph, and inline tag
     }
 }
 
+fn expectSource(buffer: []const u8, node: *const Node, expected: []const u8) !void {
+    const source = sourceOf(node);
+    try std.testing.expectEqualStrings(expected, buffer[source.start..source.end]);
+}
+
+test "each node knows where it starts and ends in the source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const buffer = "\xEF\xBB\xBF# a\r\nb\r\n\r\n- d\n  - e\n\n```\nx\n```\n" ++
+        "A | B\n- | -\n1 | 2\n<div>\nc\n\n[r]: /u\ntitle\n---\n";
+    const nodes = try parse(arena.allocator(), buffer, .{});
+    try std.testing.expectEqual(@as(usize, 1), nodes.len);
+    try expectSource(buffer, nodes[0], "# a");
+    const children = nodes[0].heading.children.items;
+    try std.testing.expectEqual(@as(usize, 8), children.len);
+    try expectSource(buffer, children[0], "b");
+    try expectSource(buffer, children[1], "");
+    try expectSource(buffer, children[2], "- d\n  - e");
+    const first = children[2].list.items[0];
+    const e = elementSourceOf(first.children.items[0]);
+    try std.testing.expectEqualStrings("- d", buffer[elementSourceOf(first).start..elementSourceOf(first).end]);
+    try std.testing.expectEqualStrings("  - e", buffer[e.start..e.end]);
+    try expectSource(buffer, children[3], "```\nx\n```");
+    try expectSource(buffer, children[4], "A | B\n- | -\n1 | 2");
+    try expectSource(buffer, children[5], "<div>\nc");
+    try expectSource(buffer, children[6], "[r]: /u");
+    try expectSource(buffer, children[7], "title\n---");
+}
+
+test "a quote's source holds its lines, and what it holds starts after its markers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const buffer = "> a\n>> b\n> ```\n> c\n> ```\n";
+    const nodes = try parse(arena.allocator(), buffer, .{});
+    try std.testing.expectEqual(@as(usize, 1), nodes.len);
+    try expectSource(buffer, nodes[0], buffer[0 .. buffer.len - 1]);
+    const items = nodes[0].block_quote.items;
+    try expectSource(buffer, items[0], " a");
+    try expectSource(buffer, items[1], ">> b");
+    try expectSource(buffer, items[1].block_quote.items[0], " b");
+    try expectSource(buffer, items[2], " ```\n> c\n> ```");
+
+    // Quotes nested on a quote's first line are quotes too.
+    const nested = try parse(arena.allocator(), ">> x\n", .{});
+    try std.testing.expect(nested[0].block_quote.items[0].* == .block_quote);
+}
+
 test "other unimplemented block concepts remain available as text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1006,7 +1055,7 @@ pub const Options = struct {
 /// so only allocation fails. Allocations are not freed individually, so pass
 /// an arena. The result references `buffer`.
 pub fn parse(arena: std.mem.Allocator, buffer: []const u8, options: Options) error{OutOfMemory}![]*Node {
-    var ctx: Context = .{};
+    var ctx: Context = .{ .base = buffer.ptr };
     var reader: std.Io.Reader = .fixed(if (std.mem.startsWith(u8, buffer, "\xEF\xBB\xBF")) buffer[3..] else buffer);
 
     // A fixed reader holds every line in its buffer and never reads more.
@@ -1017,7 +1066,33 @@ pub fn parse(arena: std.mem.Allocator, buffer: []const u8, options: Options) err
     return ctx.graph.toOwnedSlice(arena);
 }
 
+/// Where a node starts and ends in the buffer `parse` read, as byte offsets into it. It runs from
+/// the start of the node's first line, or of what is left of it after the markers of the block
+/// quotes it is in, to the end of its last line, without the line's ending. A heading's children
+/// are not in its source, and a list's elements are in the list's.
+pub const Source = struct { start: usize, end: usize };
+
+/// The source of a node `parse` made; a node made otherwise has none.
+pub fn sourceOf(node: *const Node) Source {
+    const located: *const Located(Node) = @alignCast(@fieldParentPtr("value", node));
+    return located.source;
+}
+
+/// The source of a list's element `parse` made: its own line, without its children.
+pub fn elementSourceOf(element: *const Node.Element) Source {
+    const located: *const Located(Node.Element) = @alignCast(@fieldParentPtr("value", element));
+    return located.source;
+}
+
+fn Located(comptime T: type) type {
+    return struct { value: T, source: Source };
+}
+
 const Context = struct {
+    /// The start of the buffer `parse` read, which sources count from.
+    base: [*]const u8,
+    /// The source of the line being parsed.
+    line: Source = .{ .start = 0, .end = 0 },
     graph: std.ArrayList(*Node) = .empty,
     previous_node: ?*Node = null,
     previous_heading: ?*Node = null,
@@ -1047,7 +1122,7 @@ const Context = struct {
 
         const parent_node = findParentHadingNode(ctx.previous_heading, level);
 
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .{
             .heading = .{
                 .id = id,
@@ -1073,9 +1148,7 @@ const Context = struct {
         line: []const u8,
         options: Options,
     ) !void {
-        _ = ctx;
-
-        var inner_ctx: Context = .{ .graph = block.* };
+        var inner_ctx: Context = .{ .base = ctx.base, .graph = block.* };
         try inner_ctx.parseLine(arena, line, options);
         block.* = inner_ctx.graph;
     }
@@ -1085,18 +1158,20 @@ const Context = struct {
         if (ctx.previous_node) |previous_node| {
             switch (previous_node.*) {
                 .block_quote => |*block_node| {
+                    ctx.extend(previous_node);
                     var i: usize = 1;
                     var n = block_node;
                     while (i < bounded_depth) : (i += 1) {
                         if (n.items.len > 0) {
                             const last = n.items[n.items.len - 1];
                             if (last.* == .block_quote) {
+                                ctx.extend(last);
                                 n = &last.block_quote;
                                 continue;
                             }
                         }
 
-                        const nested = try arena.create(Node);
+                        const nested = try ctx.createNode(arena);
                         nested.* = .{ .block_quote = .empty };
                         try n.append(arena, nested);
                         n = &nested.block_quote;
@@ -1108,10 +1183,18 @@ const Context = struct {
             }
         }
 
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .{ .block_quote = .empty };
+        var n = &node.block_quote;
+        // The quotes nested within it on its first line.
+        for (1..bounded_depth) |_| {
+            const nested = try ctx.createNode(arena);
+            nested.* = .{ .block_quote = .empty };
+            try n.append(arena, nested);
+            n = &nested.block_quote;
+        }
 
-        try ctx.innerAppendBlockQuoteNode(arena, &node.block_quote, line, options);
+        try ctx.innerAppendBlockQuoteNode(arena, n, line, options);
         return try ctx.appendNode(arena, node);
     }
 
@@ -1123,9 +1206,9 @@ const Context = struct {
         line: []const u8,
         options: Options,
     ) !void {
-        _ = ctx;
-
-        const element = try arena.create(Node.Element);
+        const located = try arena.create(Located(Node.Element));
+        located.source = ctx.line;
+        const element = &located.value;
 
         element.* = .{
             .text = try parseLineText(arena, line[skipBlank(line)..], options),
@@ -1148,6 +1231,7 @@ const Context = struct {
         if (ctx.previous_node) |previous_node| {
             switch (previous_node.*) {
                 .list => |*list_node| {
+                    ctx.extend(previous_node);
                     var i: usize = 0;
                     var n = list_node;
                     while (i < bounded_depth) : (i += 1) {
@@ -1161,22 +1245,35 @@ const Context = struct {
             }
         }
 
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .{ .list = .empty };
 
         try ctx.innerAppendListNode(arena, &node.list, element_data, line, options);
         return try ctx.appendNode(arena, node);
     }
 
+    /// A node whose source is the line being parsed.
+    fn createNode(ctx: *const Context, arena: std.mem.Allocator) error{OutOfMemory}!*Node {
+        const located = try arena.create(Located(Node));
+        located.source = ctx.line;
+        return &located.value;
+    }
+
+    /// Makes `node`'s source end where the line being parsed ends.
+    fn extend(ctx: *const Context, node: *Node) void {
+        const located: *Located(Node) = @alignCast(@fieldParentPtr("value", node));
+        located.source.end = ctx.line.end;
+    }
+
     fn appendHorizontalRule(ctx: *Context, arena: std.mem.Allocator) !void {
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .horizontal_rule;
 
         try ctx.appendNode(arena, node);
     }
 
     fn appendCodeBlock(ctx: *Context, arena: std.mem.Allocator, skipped: usize, fence_len: usize, language: []const u8) !void {
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .{
             .code_block = .{
                 .closed = false,
@@ -1212,6 +1309,7 @@ const Context = struct {
         }
 
         previous_node.* = .{ .table = columns };
+        ctx.extend(previous_node);
         return true;
     }
 
@@ -1455,7 +1553,7 @@ const Context = struct {
     }
 
     fn appendTextNode(ctx: *Context, arena: std.mem.Allocator, line: []const u8, options: Options) !void {
-        const node = try arena.create(Node);
+        const node = try ctx.createNode(arena);
         node.* = .{ .text = try parseLineText(arena, line, options) };
 
         try ctx.appendNode(arena, node);
@@ -1828,7 +1926,10 @@ const Context = struct {
     // TODO: This should use a Reader instead
     fn parseLine(ctx: *Context, arena: std.mem.Allocator, raw_line: []const u8, options: Options) std.mem.Allocator.Error!void {
         const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
+        const start = line.ptr - ctx.base;
+        ctx.line = .{ .start = start, .end = start + line.len };
         if (ctx.openCodeBlock()) |node| {
+            ctx.extend(node);
             const block = &node.code_block;
             const trimmed = std.mem.trimEnd(u8, line[Context.skipBlank(line)..], " \t");
             if (trimmed.len >= block.fence_len and std.mem.allEqual(u8, trimmed, '`')) {
@@ -1845,6 +1946,7 @@ const Context = struct {
             if (block.kind >= 6 and skipped == line.len) {
                 block.closed = true;
             } else {
+                ctx.extend(node);
                 try block.lines.append(arena, line);
                 if (htmlBlockEnds(block.kind, line)) block.closed = true;
                 return;
@@ -1856,6 +1958,7 @@ const Context = struct {
 
         if (ctx.previous_node) |previous_node| {
             if (previous_node.* == .table and !startsBlock(skipped_line) and containsTablePipe(skipped_line)) {
+                ctx.extend(previous_node);
                 return appendTableRow(arena, previous_node.table, skipped_line, options);
             }
         }
@@ -1865,13 +1968,13 @@ const Context = struct {
         // A definition, and the seventh kind of HTML block, can't interrupt a paragraph.
         const in_paragraph = ctx.previous_line != null and ctx.previous_node != null and ctx.previous_node.?.* == .text;
         if (skipped < 4) if (htmlBlockStart(skipped_line, in_paragraph)) |kind| {
-            const node = try arena.create(Node);
+            const node = try ctx.createNode(arena);
             node.* = .{ .html_block = .{ .kind = kind, .lines = .empty, .closed = htmlBlockEnds(kind, skipped_line) } };
             try node.html_block.lines.append(arena, line);
             return ctx.appendNode(arena, node);
         };
         if (skipped < 4 and !in_paragraph) if (parseLinkDefinition(skipped_line)) |definition| {
-            const node = try arena.create(Node);
+            const node = try ctx.createNode(arena);
             node.* = .{ .link_definition = definition };
             return ctx.appendNode(arena, node);
         };
@@ -2110,7 +2213,7 @@ const Context = struct {
         // under a heading or not.
         const node = ctx.previous_node orelse return;
         if (node.* != .text) return;
-        const new_node = try arena.create(Node);
+        const new_node = try ctx.createNode(arena);
         new_node.* = .line_break;
         ctx.previous_node = new_node;
         if (ctx.previous_heading) |heading| {
@@ -2147,6 +2250,7 @@ const Context = struct {
             .parent = new_parent,
             .children = .empty,
         } };
+        ctx.extend(node);
         ctx.previous_heading = node;
         ctx.previous_node = node;
     }
