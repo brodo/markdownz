@@ -459,6 +459,20 @@ test "unordered ordered and task lists" {
     try std.testing.expect(!tasks[0].list.items[1].data.task);
 }
 
+test "a task is done with x or X, and other marks are text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const tasks = try parse(arena.allocator(), "- [X] done\n- [x] done\n- [ ] pending\n", .{});
+    try std.testing.expect(tasks[0].list.items[0].data.task);
+    try std.testing.expect(tasks[0].list.items[1].data.task);
+    try std.testing.expect(!tasks[0].list.items[2].data.task);
+
+    const other = try parse(arena.allocator(), "- [a] foo\n", .{});
+    try std.testing.expect(other[0].list.items[0].data == .unordered);
+    try expectTextContentSections(other[0].list.items[0].text, "[a] foo");
+}
+
 test "nested lists use two-space indentation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1644,11 +1658,13 @@ const Context = struct {
             },
             '-' => {
                 if (skipped_line.len > 1 and skipped_line[1] == ' ') {
-                    const is_task = skipped_line.len >= 6 and skipped_line[2] == '[' and skipped_line[4] == ']' and skipped_line[5] == ' ';
+                    // GitHub's task list items: `[ ]`, `[x]` or `[X]`, then a space.
+                    const is_task = skipped_line.len >= 6 and skipped_line[2] == '[' and skipped_line[4] == ']' and
+                        skipped_line[5] == ' ' and std.mem.findScalar(u8, " xX", skipped_line[3]) != null;
 
                     return try ctx.appendListNode(
                         arena,
-                        if (is_task) .{ .task = skipped_line[3] == 'x' } else .unordered,
+                        if (is_task) .{ .task = skipped_line[3] != ' ' } else .unordered,
                         skipped / 2,
                         if (is_task) skipped_line[6..] else skipped_line[2..],
                         options,
