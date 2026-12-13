@@ -66,27 +66,22 @@ fn renderNode(writer: *std.Io.Writer, node: *markdown.Node) std.Io.Writer.Error!
             try renderSections(writer, sections);
             try writer.writeAll("</p>\n");
         },
-        .line_break => try writer.writeAll("<br>\n"),
         .horizontal_rule => try writer.writeAll("<hr>\n"),
         .code_block => |block| {
             try writer.writeAll("<pre><code");
             if (block.language.len > 0) {
-                const language = std.mem.trim(u8, block.language, " \t");
-                const end = std.mem.indexOfAny(u8, language, " \t") orelse language.len;
-                if (end > 0) {
-                    try writer.writeAll(" class=\"language-");
-                    try writeEscaped(writer, language[0..end], .attribute);
-                    try writer.writeByte('"');
-                }
+                try writer.writeAll(" class=\"language-");
+                try writeEscaped(writer, block.language, .attribute);
+                try writer.writeByte('"');
             }
             try writer.writeByte('>');
-            for (block.lines.items, 0..) |line, index| {
-                if (index > 0) try writer.writeByte('\n');
+            for (block.lines.items) |line| {
                 try writeEscaped(writer, line, .text);
+                try writer.writeByte('\n');
             }
             try writer.writeAll("</code></pre>\n");
         },
-        .list => |list| try renderList(writer, list.items),
+        .list => |list| try renderList(writer, list),
         .block_quote => |quote| {
             try writer.writeAll("<blockquote>\n");
             try renderNodes(writer, quote.items);
@@ -113,61 +108,44 @@ fn renderNode(writer: *std.Io.Writer, node: *markdown.Node) std.Io.Writer.Error!
     }
 }
 
-fn renderList(writer: *std.Io.Writer, elements: []const *markdown.Node.Element) !void {
-    var index: usize = 0;
-    while (index < elements.len) {
-        const tag: enum { ordered, unordered, task } = switch (elements[index].data) {
-            .ordered => .ordered,
-            .unordered => .unordered,
-            .task => .task,
-        };
-        const start = index;
-        while (index < elements.len and switch (elements[index].data) {
-            .ordered => tag == .ordered,
-            .unordered => tag == .unordered,
-            .task => tag == .task,
-        }) : (index += 1) {}
-
-        switch (tag) {
-            .ordered => {
-                try writer.writeAll("<ol");
-                const first = elements[start].data.ordered;
-                if (first != 1) try writer.print(" start=\"{d}\"", .{first});
-                try writer.writeAll(">\n");
-            },
-            .unordered => try writer.writeAll("<ul>\n"),
-            .task => try writer.writeAll("<ul class=\"task-list\">\n"),
-        }
-
-        for (elements[start..index], 0..) |element, offset| {
-            try writer.writeAll("<li");
-            switch (element.data) {
-                .ordered => |number| {
-                    const expected = elements[start].data.ordered + offset;
-                    if (number != expected) try writer.print(" value=\"{d}\"", .{number});
-                },
-                .task => try writer.writeAll(" class=\"task-list-item\""),
-                .unordered => {},
-            }
-            try writer.writeByte('>');
-            if (element.data == .task) {
-                try writer.writeAll("<input type=\"checkbox\" disabled");
-                if (element.data.task) try writer.writeAll(" checked");
-                try writer.writeAll("> ");
-            }
-            try renderSections(writer, element.text);
-            if (element.children.items.len > 0) {
-                try writer.writeByte('\n');
-                try renderList(writer, element.children.items);
-            }
-            try writer.writeAll("</li>\n");
-        }
-
-        try writer.writeAll(switch (tag) {
-            .ordered => "</ol>\n",
-            .unordered, .task => "</ul>\n",
-        });
+/// A list as CommonMark writes one: the paragraphs of a tight list without `<p>`.
+fn renderList(writer: *std.Io.Writer, list: markdown.Node.List) std.Io.Writer.Error!void {
+    switch (list.marker) {
+        .ordered => |ordered| {
+            try writer.writeAll("<ol");
+            if (ordered.start != 1) try writer.print(" start=\"{d}\"", .{ordered.start});
+            try writer.writeAll(">\n");
+        },
+        .bullet => try writer.writeAll("<ul>\n"),
     }
+    for (list.elements.items) |element| {
+        try writer.writeAll("<li");
+        if (element.task != null) try writer.writeAll(" class=\"task-list-item\"");
+        try writer.writeByte('>');
+        if (element.task) |done| {
+            try writer.writeAll("<input type=\"checkbox\" disabled");
+            if (done) try writer.writeAll(" checked");
+            try writer.writeAll("> ");
+        }
+        // Whether what was written last ends a line, as a block does.
+        var line_ended = false;
+        for (element.children.items) |child| {
+            if (list.tight and child.* == .text) {
+                if (line_ended) try writer.writeByte('\n');
+                try renderSections(writer, child.text);
+                line_ended = false;
+            } else {
+                if (!line_ended) try writer.writeByte('\n');
+                try renderNode(writer, child);
+                line_ended = true;
+            }
+        }
+        try writer.writeAll("</li>\n");
+    }
+    try writer.writeAll(switch (list.marker) {
+        .ordered => "</ol>\n",
+        .bullet => "</ul>\n",
+    });
 }
 
 fn renderTable(writer: *std.Io.Writer, columns: []const markdown.Node.Column) !void {
@@ -330,10 +308,10 @@ test "headings blocks lists quotes code and tables" {
     try expectContains(html, "<h1 id=\"custom\">Heading</h1>");
     try expectContains(html, "<blockquote>\n<p>quote</p>\n</blockquote>");
     try expectContains(html, "<ul>\n<li>one\n<ul>\n<li>nested</li>");
-    try expectContains(html, "<ol start=\"3\">\n<li>three</li>\n<li value=\"5\">five</li>");
-    try expectContains(html, "<input type=\"checkbox\" disabled checked> done");
+    try expectContains(html, "<ol start=\"3\">\n<li>three</li>\n<li>five</li>\n</ol>");
+    try expectContains(html, "<li class=\"task-list-item\"><input type=\"checkbox\" disabled checked> done</li>");
     try expectContains(html, "<hr>");
-    try expectContains(html, "<pre><code class=\"language-zig\">&lt;tag&gt;&amp;</code></pre>");
+    try expectContains(html, "<pre><code class=\"language-zig\">&lt;tag&gt;&amp;\n</code></pre>");
     try expectContains(html, "<th style=\"text-align: left\">Name</th>");
     try expectContains(html, "<td style=\"text-align: right\">right</td>");
 }
@@ -348,10 +326,25 @@ test "an HTML block is written escaped" {
     try std.testing.expectEqualStrings("<p>&lt;div&gt;\n&lt;b&gt;x&lt;/b&gt;</p>\n", html);
 }
 
+test "a loose list's paragraphs are in <p>, and a tight list's are not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "- a\n\n  b\n- c\n\n1. d\n   - e\n\n   ```\n   f\n   ```\n";
+    const nodes = try markdown.parse(arena.allocator(), source, .{});
+    const html = try renderAlloc(std.testing.allocator, nodes, .{ .document = false });
+    defer std.testing.allocator.free(html);
+
+    try std.testing.expectEqualStrings(
+        "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n" ++
+            "<ol>\n<li>\n<p>d</p>\n<ul>\n<li>e</li>\n</ul>\n<pre><code>f\n</code></pre>\n</li>\n</ol>\n",
+        html,
+    );
+}
+
 test "a column without alignment has no style" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const nodes = try markdown.parse(arena.allocator(), "A | B\n- | :-\na | b\n", .{});
+    const nodes = try markdown.parse(arena.allocator(), "| A | B |\n| - | :- |\n| a | b |\n", .{});
     const html = try renderAlloc(std.testing.allocator, nodes, .{ .document = false });
     defer std.testing.allocator.free(html);
 

@@ -128,15 +128,30 @@ The Vaxis example shows a Surface and Measure for libvaxis. It builds libvaxis w
 
 ## Supported Syntax
 
-- ATX and Setext headings, including custom IDs
-- Paragraphs, horizontal rules, and fenced code blocks
-- Block quotes and nested ordered, unordered, and task lists
+Blocks are read as [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) reads them, with the
+tables and task lists of [GitHub Flavored Markdown](https://github.github.com/gfm/):
+
+- ATX and setext headings, with custom IDs on ATX headings (`# Heading {id}`)
+- Paragraphs over lines, with lazy continuation lines, and thematic breaks
+- Indented code blocks, and fenced code blocks of backticks or tildes with info strings
+- Block quotes and lists that hold any blocks, tight or loose, with every list marker
+- Task list items, `[ ]`, `[x]` and `[X]`
+- HTML blocks, of each of CommonMark's seven kinds
+- Link reference definitions, over one line or several
+- Tables with column alignment
+- LF, CRLF and CR line endings, and tabs as CommonMark expands them
+
+Each node knows where it starts and ends in the text it was read from (`sourceOf`,
+`elementSourceOf`).
+
+Inlines:
+
 - Bold, italic, bold-italic, underline, strikethrough, highlight, and inline code
 - Links, images, hover text, and emoji shortcodes
-- Tables with column alignment
-- LF and CRLF input
 
-Automatic URLs, raw HTML, entities, and general backslash escapes are not implemented. Markdown marker detection is currently ASCII-oriented, while UTF-8 content is preserved.
+Automatic URLs, raw HTML, entities, general backslash escapes and links to reference definitions
+are not implemented. Markdown marker detection is currently ASCII-oriented, while UTF-8 content
+is preserved.
 
 ## Examples
 

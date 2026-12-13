@@ -17,7 +17,8 @@ test "default viewer document exercises supported concepts" {
     try std.testing.expectEqual(@as(usize, 1), countNodes(nodes, .table));
     try std.testing.expectEqual(@as(usize, 2), countNodes(nodes, .code_block));
     try std.testing.expectEqual(@as(usize, 2), countNodes(nodes, .block_quote));
-    try std.testing.expectEqual(@as(usize, 1), countNodes(nodes, .list));
+    // A bullet list, an ordered one and a list of tasks, each holding the lists nested in it.
+    try std.testing.expectEqual(@as(usize, 3), countNodes(nodes, .list));
 
     try std.testing.expect(hasSection(nodes, .link));
     try std.testing.expect(hasSection(nodes, .image));
@@ -57,8 +58,8 @@ fn hasSection(nodes: []const *markdown.Node, expected: std.meta.Tag(markdown.Nod
             },
             .text => |text| if (hasSections(text, expected)) return true,
             .block_quote => |quote| if (hasSection(quote.items, expected)) return true,
-            .list => |list| for (list.items) |item| {
-                if (hasSections(item.text, expected) or hasElements(item.children.items, expected)) return true;
+            .list => |list| for (list.elements.items) |element| {
+                if (hasSection(element.children.items, expected)) return true;
             },
             .table => |table| for (table) |column| {
                 if (hasSections(column.header, expected)) return true;
@@ -66,13 +67,6 @@ fn hasSection(nodes: []const *markdown.Node, expected: std.meta.Tag(markdown.Nod
             },
             else => {},
         }
-    }
-    return false;
-}
-
-fn hasElements(elements: []const *markdown.Node.Element, expected: std.meta.Tag(markdown.Node.Section)) bool {
-    for (elements) |element| {
-        if (hasSections(element.text, expected) or hasElements(element.children.items, expected)) return true;
     }
     return false;
 }

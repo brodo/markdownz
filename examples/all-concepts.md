@@ -45,8 +45,8 @@ The parser also recognizes __underline extension syntax__ when its underline opt
 
 1. First ordered item
 2. Second ordered item
-  1. Nested ordered item
-  2. Another nested ordered item
+   1. Nested ordered item
+   2. Another nested ordered item
 
 - [x] Completed task
 - [ ] Incomplete task
@@ -80,7 +80,7 @@ Special Markdown characters stay literal here: **bold** [link](url)
 | :--- | :---: | ---: |
 | Headings | Supported | Six levels and custom IDs |
 | Tables | Supported | Alignment and inline formatting |
-| Escaped \| pipe | `a|b` | Pipes remain in their cells |
+| Escaped \| pipe | `a\|b` | Pipes remain in their cells |
 | Missing value | | Empty cells are padded |
 
 ## Unsupported syntax

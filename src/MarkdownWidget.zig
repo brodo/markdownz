@@ -234,6 +234,11 @@ pub const Renderer = struct {
                     te.deinit();
                 },
                 .text => |sections| {
+                    // A paragraph after another block is spaced from it.
+                    if (i > 0) {
+                        self.deinitTextLayout();
+                        _ = dvui.spacer(@src(), .{ .min_size_content = .height(9), .id_extra = i });
+                    }
                     self.renderText(sections, options);
                 },
                 .horizontal_rule => {
@@ -249,12 +254,8 @@ pub const Renderer = struct {
                         .margin = .all(12),
                     });
                 },
-                .line_break => {
-                    self.deinitTextLayout();
-                    _ = dvui.spacer(@src(), .{ .min_size_content = .height(9), .id_extra = i });
-                },
                 .list => |list| {
-                    self.renderList(list, 0, options);
+                    try self.renderList(gpa, list, 0, options);
                 },
                 .table => |columns| {
                     self.deinitTextLayout();
@@ -285,53 +286,58 @@ pub const Renderer = struct {
         return hash.final();
     }
 
-    fn renderList(self: *Renderer, list: std.ArrayList(*Parser.Node.Element), iter: usize, options: InitOptions) void {
-        const tl = self.getTextLayout();
-
-        var ordered_initial: usize = 0;
-        var ordered_index: usize = 0;
-        var in_ordered_run = false;
-        for (list.items, 0..) |element, i| {
-            switch (element.data) {
-                .ordered => |num| {
-                    if (!in_ordered_run) {
-                        ordered_initial = @max(num, 1);
-                        ordered_index = 0;
-                        in_ordered_run = true;
-                    }
+    /// Each element's marker with its first paragraph beside it; its other paragraphs and its
+    /// lists follow, indented, and its other blocks under them.
+    fn renderList(
+        self: *Renderer,
+        gpa: std.mem.Allocator,
+        list: Parser.Node.List,
+        iter: usize,
+        options: InitOptions,
+    ) std.mem.Allocator.Error!void {
+        for (list.elements.items, 0..) |element, i| {
+            var tl = self.getTextLayout();
+            if (!list.tight and i > 0) tl.addText("\n", .{});
+            if (element.task) |done| {
+                if (iter > 0) tl.format("{[e]c:<[i]}", .{ .e = ' ', .i = iter * 4 }, .{});
+                var wdo: dvui.WidgetData = undefined;
+                checkbox(@src(), done, .{
+                    .rect = .fromPoint(tl.insert_pt),
+                    .data_out = &wdo,
+                    .id_extra = i,
+                    .margin = .all(0),
+                    .padding = .all(0),
+                });
+                tl.insert_pt.x += wdo.rect.w + 7;
+            } else switch (list.marker) {
+                .ordered => |ordered| {
                     if (options.ordered_list_alphabetic) {
-                        const marker: u8 = @intCast('a' + (ordered_index % 26));
+                        const marker: u8 = @intCast('a' + (i % 26));
                         tl.format("{[marker]c:>[i]}. ", .{ .i = iter * 4, .marker = marker }, .{});
                     } else {
-                        tl.format("{[num]d:>[i]}. ", .{ .i = iter * 4, .num = ordered_initial + ordered_index }, .{});
+                        tl.format("{[num]d:>[i]}. ", .{ .i = iter * 4, .num = ordered.start +| i }, .{});
                     }
-                    ordered_index += 1;
                 },
-                .unordered => {
-                    in_ordered_run = false;
+                .bullet => {
                     const indicator = if (options.unordered_list_indicators.len == 0)
                         "•"
                     else
                         options.unordered_list_indicators[iter % options.unordered_list_indicators.len];
                     tl.format("{[indicator]s:>[i]} ", .{ .i = iter * 4, .indicator = indicator }, .{});
                 },
-                .task => |done| {
-                    in_ordered_run = false;
-                    if (iter > 0) tl.format("{[e]c:<[i]}", .{ .e = ' ', .i = iter * 4 }, .{});
-                    var wdo: dvui.WidgetData = undefined;
-                    checkbox(@src(), done, .{
-                        .rect = .fromPoint(tl.insert_pt),
-                        .data_out = &wdo,
-                        .id_extra = i,
-                        .margin = .all(0),
-                        .padding = .all(0),
-                    });
-                    tl.insert_pt.x += wdo.rect.w + 7;
-                },
             }
 
-            iterateSections(tl, .{ .font = dvui.themeGet().font_body }, element.text, null, options);
-            renderList(self, element.children, iter + 1, options);
+            for (element.children.items, 0..) |child, index| switch (child.*) {
+                .text => |sections| {
+                    if (index > 0) {
+                        tl = self.getTextLayout();
+                        tl.format("{[e]c:<[i]}", .{ .e = ' ', .i = (iter + 1) * 4 }, .{});
+                    }
+                    iterateSections(tl, .{ .font = dvui.themeGet().font_body }, sections, null, options);
+                },
+                .list => |nested| try self.renderList(gpa, nested, iter + 1, options),
+                else => try self.innerRender(gpa, element.children.items[index .. index + 1], options),
+            };
         }
     }
 
@@ -456,6 +462,10 @@ pub const Renderer = struct {
         iterateSections(tl, .{ .font = dvui.themeGet().font_body }, sections, null, options);
     }
 
+    fn addText(tl: *dvui.TextLayoutWidget, text: []const u8, url: ?[]const u8, dvui_opts: dvui.Options) void {
+        if (url) |u| tl.addLink(.{ .url = u, .text = text }, dvui_opts) else tl.addText(text, dvui_opts);
+    }
+
     fn iterateSections(
         tl: *dvui.TextLayoutWidget,
         dvui_opts: dvui.Options,
@@ -465,8 +475,14 @@ pub const Renderer = struct {
     ) void {
         for (sections) |section| {
             switch (section) {
+                // The line feeds of a paragraph's text wrap as spaces do.
                 .default => |text| {
-                    if (url) |u| tl.addLink(.{ .url = u, .text = text }, dvui_opts) else tl.addText(text, dvui_opts);
+                    var lines = std.mem.splitScalar(u8, text, '\n');
+                    var first = true;
+                    while (lines.next()) |line| : (first = false) {
+                        if (!first) addText(tl, " ", url, dvui_opts);
+                        addText(tl, line, url, dvui_opts);
+                    }
                 },
                 .bold => |sec| {
                     iterateSections(tl, dvui_opts.override(.{ .font = dvui_opts.font.?.withWeight(.bold) }), sec, url, options);

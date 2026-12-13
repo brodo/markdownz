@@ -1,9 +1,12 @@
 //! TODO: Support UTF-8 properly, all checks atm assume ascii encoding
 
 const std = @import("std");
+const Blocks = @import("Blocks.zig");
 const max_nesting_depth = 128;
 
 pub const Node = union(enum) {
+    /// An ATX or setext heading. It holds the blocks after it up to the next heading of its level
+    /// or above, in the document, in a block quote and in a list's element alike.
     heading: struct {
         /// \# Heading {**custom-id**}
         id: ?[]const u8,
@@ -12,20 +15,30 @@ pub const Node = union(enum) {
         parent: ?*Node,
         children: std.ArrayList(*Node),
     },
-    list: std.ArrayList(*Element),
+    list: List,
+    /// A fenced or an indented code block. Its lines are as written, without what the indent of
+    /// the opening fence, or the four columns of an indented block, take from each.
     code_block: struct {
+        /// The first word of the info string, as written.
         language: []const u8,
+        /// What follows the opening fence, without the spaces around it, as written; empty for an
+        /// indented block.
+        info: []const u8,
+        /// The indent of the opening fence.
         initial_indentation: usize,
+        /// The length of the opening fence; 0 for an indented block.
         fence_len: usize,
         lines: std.ArrayList([]const u8),
+        /// Whether a closing fence ends the block; an indented block is always closed.
         closed: bool,
     },
+    /// A paragraph. Its lines, without the spaces that start them, are joined by line feeds, and
+    /// the spaces that end the last are left out.
     text: []Section,
-    line_break: void,
     horizontal_rule: void,
     block_quote: std.ArrayList(*Node),
-    // TODO: All the bellow need to be implemented
     table: []Column,
+    // TODO: All the bellow need to be implemented
     footnote: []Section,
     /// > [!x]
     /// >
@@ -39,32 +52,44 @@ pub const Node = union(enum) {
         /// CommonMark's kind, 1 to 7, which says where the block ends.
         kind: u3,
         lines: std.ArrayList([]const u8),
+        /// Whether what its kind ends at ends it: a line that holds its end for the first five,
+        /// a blank line for the sixth and seventh.
         closed: bool,
     },
-    /// A link reference definition on one line: `[label]: destination "title"`. Its slices are
-    /// as written, escapes and all; `title` is empty where it has none.
+    /// A link reference definition: `[label]: destination "title"`, which starts a paragraph and
+    /// may run over lines. Its slices are as written, escapes and all, with a line feed where a
+    /// line ends; `title` is empty where it has none.
     link_definition: struct {
         label: []const u8,
         url: []const u8,
         title: []const u8,
     },
 
-    pub const Element = struct {
-        text: []Section,
-        children: std.ArrayList(*Element),
-        data: Data,
+    pub const List = struct {
+        elements: std.ArrayList(*Element),
+        marker: Marker,
+        /// Whether no blank line parts two of its elements, or two blocks of one, as CommonMark has
+        /// a tight list: its paragraphs are then drawn without the space around them.
+        tight: bool,
 
-        const Data = union(Node.ListType) {
-            ordered: usize,
-            unordered: void,
-            task: bool,
+        pub const Marker = union(enum) {
+            /// `-`, `+` or `*`.
+            bullet: u8,
+            ordered: struct {
+                /// The number of the first element; those after it count on from it.
+                start: usize,
+                /// `.` or `)`.
+                delimiter: u8,
+            },
         };
     };
 
-    const ListType = enum {
-        ordered,
-        unordered,
-        task,
+    pub const Element = struct {
+        /// The blocks the element holds.
+        children: std.ArrayList(*Node),
+        /// Whether a task of GitHub's is done, `[x]` or `[X]`, or not, `[ ]`, where its first
+        /// paragraph starts with one; null for an element that is no task.
+        task: ?bool,
     };
 
     pub const Section = union(enum) {
@@ -105,9 +130,1097 @@ pub const Node = union(enum) {
         values: [][]Section,
 
         /// `none` for a delimiter cell without a colon, like `---`.
-        pub const Alignment = enum { none, left, right, center };
+        pub const Alignment = Blocks.Alignment;
     };
 };
+
+pub const Options = struct {
+    mode: enum(u1) {
+        /// Allow padding on contained elements
+        loose,
+        /// No padding strictly enforced in places like image urls
+        strict,
+    } = .loose,
+    /// Parse `__text__` as an `underline` node
+    underline_extension: bool = false,
+};
+
+/// Parses `buffer` into a list of nodes, its blocks as CommonMark 0.31.2 reads them, with the
+/// tables and tasks of GitHub's extensions. Malformed markdown is kept as text, so only
+/// allocation fails. Allocations are not freed individually, so pass an arena. The result
+/// references `buffer`.
+pub fn parse(arena: std.mem.Allocator, buffer: []const u8, options: Options) error{OutOfMemory}![]*Node {
+    const from: usize = if (std.mem.startsWith(u8, buffer, "\xEF\xBB\xBF")) 3 else 0;
+    var builder: Builder = .{
+        .arena = arena,
+        .tree = try Blocks.parse(arena, buffer, from, max_nesting_depth),
+        .options = options,
+    };
+    var nodes = try builder.blocks(0);
+    return nodes.toOwnedSlice(arena);
+}
+
+/// Where a node starts and ends in the buffer `parse` read, as byte offsets into it. It runs from
+/// where the markers of the containers it is in end on its first line, which is the start of the
+/// line for a node of the document's, to the end of its last line, without the line's ending. A
+/// heading's children are not in its source, and a list's elements are in the list's.
+pub const Source = struct { start: usize, end: usize };
+
+/// The source of a node `parse` made; a node made otherwise has none.
+pub fn sourceOf(node: *const Node) Source {
+    const located: *const Located(Node) = @alignCast(@fieldParentPtr("value", node));
+    return located.source;
+}
+
+/// The source of a list's element `parse` made: from its marker's line, its indent and all, to
+/// the last line of what it holds.
+pub fn elementSourceOf(element: *const Node.Element) Source {
+    const located: *const Located(Node.Element) = @alignCast(@fieldParentPtr("value", element));
+    return located.source;
+}
+
+fn Located(comptime T: type) type {
+    return struct { value: T, source: Source };
+}
+
+/// Makes nodes of the blocks `Blocks.parse` read.
+const Builder = struct {
+    arena: std.mem.Allocator,
+    tree: Blocks.Tree,
+    options: Options,
+
+    fn create(b: *Builder, value: Node, start: usize, end: usize) error{OutOfMemory}!*Node {
+        const located = try b.arena.create(Located(Node));
+        located.* = .{ .value = value, .source = .{ .start = start, .end = end } };
+        return &located.value;
+    }
+
+    /// The end of the last line of a block or of what it holds.
+    fn endOf(b: *Builder, id: u32) usize {
+        return b.tree.line_ends[b.tree.lastLine(id)];
+    }
+
+    /// The nodes of the blocks the container `id` holds, in sections under their headings.
+    fn blocks(b: *Builder, id: u32) error{OutOfMemory}!std.ArrayList(*Node) {
+        var out: std.ArrayList(*Node) = .empty;
+        for (b.tree.node(id).children.items) |child| try b.append(&out, child);
+        return sectioned(b.arena, out.items);
+    }
+
+    fn append(b: *Builder, out: *std.ArrayList(*Node), id: u32) error{OutOfMemory}!void {
+        const block = b.tree.node(id);
+        const end = b.endOf(id);
+        const node: *Node = switch (block.kind) {
+            .paragraph => return b.paragraph(out, id, 0),
+            .heading => if (block.setext) return b.paragraph(out, id, 0) else heading: {
+                const line = atxText(block.lines.items[0].text);
+                const brace = std.mem.findScalarLast(u8, line, '{');
+                const has_id = brace != null and line.len > 1 and line[line.len - 1] == '}';
+                const text = if (has_id) std.mem.trimEnd(u8, line[0..brace.?], " \t") else line;
+                break :heading try b.create(.{ .heading = .{
+                    .id = if (has_id) line[brace.? + 1 .. line.len - 1] else null,
+                    .level = block.level,
+                    .text = try b.inlines(text),
+                    .parent = null,
+                    .children = .empty,
+                } }, block.start, end);
+            },
+            .rule => try b.create(.horizontal_rule, block.start, end),
+            .fenced_code, .indented_code => code: {
+                const fenced = block.kind == .fenced_code;
+                const info = block.info;
+                break :code try b.create(.{ .code_block = .{
+                    .language = info[0 .. std.mem.findAny(u8, info, " \t") orelse info.len],
+                    .info = info,
+                    .initial_indentation = if (fenced) block.fence.offset else 0,
+                    .fence_len = if (fenced) block.fence.len else 0,
+                    .lines = try b.lines(block.lines.items),
+                    .closed = !fenced or block.ended,
+                } }, block.start, end);
+            },
+            .html => try b.create(.{ .html_block = .{
+                .kind = block.html_kind,
+                .lines = try b.lines(block.lines.items),
+                .closed = block.ended,
+            } }, block.start, end),
+            .quote => try b.create(.{ .block_quote = try b.blocks(id) }, block.start, end),
+            .list => try b.create(.{ .list = try b.list(id) }, block.start, end),
+            .table => try b.create(.{ .table = try b.table(block.lines.items) }, block.start, end),
+            .document, .item => unreachable,
+        };
+        try out.append(b.arena, node);
+    }
+
+    fn lines(b: *Builder, from: []const Blocks.Line) error{OutOfMemory}!std.ArrayList([]const u8) {
+        var out: std.ArrayList([]const u8) = try .initCapacity(b.arena, from.len);
+        for (from) |line| out.appendAssumeCapacity(line.text);
+        return out;
+    }
+
+    fn inlines(b: *Builder, text: []const u8) error{OutOfMemory}![]Node.Section {
+        return Inlines.parseLineText(b.arena, text, b.options);
+    }
+
+    /// The nodes of a paragraph, or of a setext heading: the link reference definitions it starts
+    /// with, and what is left of it, where anything is. `skip` bytes of its text are left out
+    /// first, as a task's marker is.
+    fn paragraph(b: *Builder, out: *std.ArrayList(*Node), id: u32, skip: usize) error{OutOfMemory}!void {
+        const block = b.tree.node(id);
+        const held = block.lines.items;
+        const text = try Blocks.content(b.arena, held);
+        var at = skip;
+        var line: usize = 0;
+        if (skip == 0) while (at < text.len) {
+            const definition = Blocks.parseDefinition(text[at..]) orelse break;
+            const count = std.mem.count(u8, text[at .. at + definition.end], "\n") + 1;
+            const start = if (line == 0) block.start else held[line].start;
+            try out.append(b.arena, try b.create(.{ .link_definition = .{
+                .label = definition.label,
+                .url = definition.url,
+                .title = definition.title,
+            } }, start, b.tree.line_ends[held[line + count - 1].index]));
+            line += count;
+            at += definition.end + 1;
+        };
+        if (line == held.len) return;
+        const body = std.mem.trim(u8, text[@min(at, text.len)..], " \t\n");
+        if (body.len == 0) return;
+        const start = if (line == 0) block.start else held[line].start;
+        const sections = try b.inlines(body);
+        const node: Node = if (block.kind == .heading) .{ .heading = .{
+            .id = null,
+            .level = block.level,
+            .text = sections,
+            .parent = null,
+            .children = .empty,
+        } } else .{ .text = sections };
+        try out.append(b.arena, try b.create(node, start, b.tree.line_ends[block.last_line]));
+    }
+
+    fn list(b: *Builder, id: u32) error{OutOfMemory}!Node.List {
+        const block = b.tree.node(id);
+        const items = block.children.items;
+        var elements: std.ArrayList(*Node.Element) = try .initCapacity(b.arena, items.len);
+        for (items) |item| elements.appendAssumeCapacity(try b.element(item));
+        const data = block.list;
+        return .{
+            .elements = elements,
+            .marker = if (data.ordered)
+                .{ .ordered = .{ .start = data.start, .delimiter = data.char } }
+            else
+                .{ .bullet = data.char },
+            .tight = b.tight(id),
+        };
+    }
+
+    fn element(b: *Builder, id: u32) error{OutOfMemory}!*Node.Element {
+        const item = b.tree.node(id);
+        var children: std.ArrayList(*Node) = .empty;
+        var task: ?bool = null;
+        for (item.children.items, 0..) |child, i| {
+            const first = b.tree.node(child);
+            if (i == 0 and first.kind == .paragraph) {
+                const text = std.mem.trimStart(u8, first.lines.items[0].text, " \t");
+                if (taskMarker(text)) |marker| {
+                    task = marker.done;
+                    try b.paragraph(&children, child, marker.len);
+                    continue;
+                }
+            }
+            try b.append(&children, child);
+        }
+        const located = try b.arena.create(Located(Node.Element));
+        located.* = .{
+            .value = .{ .children = try sectioned(b.arena, children.items), .task = task },
+            .source = .{ .start = item.start, .end = b.endOf(id) },
+        };
+        return &located.value;
+    }
+
+    /// Whether no blank line parts two items of a list, or two blocks of an item.
+    fn tight(b: *Builder, id: u32) bool {
+        const items = b.tree.node(id).children.items;
+        for (items, 0..) |item, i| {
+            if (i + 1 < items.len and b.tree.lastLine(item) + 1 < b.tree.node(items[i + 1]).first_line) return false;
+            const children = b.tree.node(item).children.items;
+            if (children.len < 2) continue;
+            for (children[0 .. children.len - 1], children[1..]) |child, next| {
+                if (b.tree.lastLine(child) + 1 < b.tree.node(next).first_line) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The columns of a table, whose lines are its header, its delimiter row and its rows. A row
+    /// with fewer cells than the header has empty ones, and what it has more is left out.
+    fn table(b: *Builder, held: []const Blocks.Line) error{OutOfMemory}![]Node.Column {
+        const header = try Blocks.cells(b.arena, held[0].text);
+        const delimiters = try Blocks.cells(b.arena, held[1].text);
+        const rows = held[2..];
+        const columns = try b.arena.alloc(Node.Column, delimiters.len);
+        for (columns, header, delimiters) |*column, text, delimiter| column.* = .{
+            .alignment = Blocks.alignment(delimiter).?,
+            .header = try b.cell(text),
+            .values = try b.arena.alloc([]Node.Section, rows.len),
+        };
+        for (rows, 0..) |row, r| {
+            const cells = try Blocks.cells(b.arena, row.text);
+            for (columns, 0..) |*column, c| {
+                column.values[r] = if (c < cells.len) try b.cell(cells[c]) else &.{};
+            }
+        }
+        return columns;
+    }
+
+    /// A table's cell, each `\|` in it a pipe.
+    fn cell(b: *Builder, text: []const u8) error{OutOfMemory}![]Node.Section {
+        if (std.mem.find(u8, text, "\\|") == null) return b.inlines(text);
+        const unpiped = try b.arena.alloc(u8, text.len - std.mem.count(u8, text, "\\|"));
+        _ = std.mem.replace(u8, text, "\\|", "|", unpiped);
+        return b.inlines(unpiped);
+    }
+};
+
+/// `nodes` in sections: each heading holds the nodes after it up to the next heading of its level
+/// or above.
+fn sectioned(arena: std.mem.Allocator, nodes: []const *Node) error{OutOfMemory}!std.ArrayList(*Node) {
+    var out: std.ArrayList(*Node) = .empty;
+    var last_heading: ?*Node = null;
+    for (nodes) |node| {
+        if (node.* == .heading) {
+            const parent = parentHeading(last_heading, node.heading.level);
+            node.heading.parent = parent;
+            if (parent) |p| try p.heading.children.append(arena, node) else try out.append(arena, node);
+            last_heading = node;
+        } else if (last_heading) |heading| {
+            try heading.heading.children.append(arena, node);
+        } else try out.append(arena, node);
+    }
+    return out;
+}
+
+/// The heading a heading of `level` after `previous` is in.
+fn parentHeading(previous: ?*Node, level: u8) ?*Node {
+    var n = previous orelse return null;
+    while (n.heading.level >= level) n = n.heading.parent orelse return null;
+    return n;
+}
+
+/// An ATX heading's text, without its closing `#`s.
+fn atxText(line: []const u8) []const u8 {
+    const text = std.mem.trim(u8, line, " \t");
+    const closing = std.mem.trimEnd(u8, text, "#");
+    if (closing.len == 0) return "";
+    const last = closing[closing.len - 1];
+    if (last == ' ' or last == '\t') return std.mem.trimEnd(u8, closing, " \t");
+    return text;
+}
+
+/// A task's marker at the start of an element's first paragraph: `[ ]`, `[x]` or `[X]`, then a
+/// space, a tab or the line's end. Its length takes the spaces after it.
+fn taskMarker(text: []const u8) ?struct { done: bool, len: usize } {
+    if (text.len < 3 or text[0] != '[' or text[2] != ']') return null;
+    const done = switch (text[1]) {
+        ' ' => false,
+        'x', 'X' => true,
+        else => return null,
+    };
+    if (text.len > 3 and text[3] != ' ' and text[3] != '\t' and text[3] != '\n') return null;
+    var len: usize = 3;
+    while (len < text.len and (text[len] == ' ' or text[len] == '\t' or text[len] == '\n')) len += 1;
+    return .{ .done = done, .len = len };
+}
+
+// Tests. A text's blocks are compared as a line each, two spaces deeper for what a container
+// holds: `p: text`, `h1: text`, `hr`, `code(info): lines`, `html: lines`, `def [label]: url
+// "title"`, `quote`, `list - tight` or `list 1. loose` with an `item`, `item [ ]` or `item [x]` for
+// each element, and `table` with its alignments (`-` none, `<` left, `=` centre, `>` right), then
+// its rows. A line feed in a text is `\n`; a heading's children follow it as its siblings.
+
+fn writeEscaped(w: *std.Io.Writer, text: []const u8) !void {
+    for (text) |c| if (c == '\n') try w.writeAll("\\n") else try w.writeByte(c);
+}
+
+fn writePlain(w: *std.Io.Writer, sections: []const Node.Section) !void {
+    for (sections) |section| switch (section) {
+        .default, .typographic => |text| try writeEscaped(w, text),
+        .code => |text| {
+            try w.writeByte('`');
+            try writeEscaped(w, text);
+            try w.writeByte('`');
+        },
+        .emoji_shortcode => |name| try w.print(":{s}:", .{name}),
+        .bold_italic, .bold, .italic, .underline, .strike_through, .highlight, .subscript, .superscript => |nested| {
+            try writePlain(w, nested);
+        },
+        .link => |link| try writePlain(w, link.title),
+        .image => |image| try writePlain(w, image.alt_text),
+    };
+}
+
+fn writeLines(w: *std.Io.Writer, lines: []const []const u8) !void {
+    if (lines.len > 0) try w.writeAll(": ");
+    for (lines, 0..) |line, i| {
+        if (i > 0) try w.writeAll("\\n");
+        try w.writeAll(line);
+    }
+}
+
+fn writeBlocks(w: *std.Io.Writer, nodes: []const *Node, depth: usize) !void {
+    for (nodes) |node| {
+        try w.splatByteAll(' ', depth * 2);
+        switch (node.*) {
+            .text => |sections| {
+                try w.writeAll("p: ");
+                try writePlain(w, sections);
+            },
+            .heading => |heading| {
+                try w.print("h{d}", .{heading.level});
+                if (heading.text.len > 0) try w.writeAll(": ");
+                try writePlain(w, heading.text);
+                if (heading.id) |id| try w.print(" {{{s}}}", .{id});
+            },
+            .horizontal_rule => try w.writeAll("hr"),
+            .code_block => |code| {
+                try w.writeAll("code");
+                if (code.info.len > 0) try w.print("({s})", .{code.info});
+                try writeLines(w, code.lines.items);
+            },
+            .html_block => |html| {
+                try w.writeAll("html");
+                try writeLines(w, html.lines.items);
+            },
+            .link_definition => |definition| {
+                try w.writeAll("def [");
+                try writeEscaped(w, definition.label);
+                try w.writeAll("]: ");
+                try writeEscaped(w, definition.url);
+                if (definition.title.len > 0) {
+                    try w.writeAll(" \"");
+                    try writeEscaped(w, definition.title);
+                    try w.writeByte('"');
+                }
+            },
+            .block_quote => |quote| {
+                try w.writeAll("quote\n");
+                try writeBlocks(w, quote.items, depth + 1);
+                continue;
+            },
+            .list => |list| {
+                switch (list.marker) {
+                    .bullet => |char| try w.print("list {c}", .{char}),
+                    .ordered => |ordered| try w.print("list {d}{c}", .{ ordered.start, ordered.delimiter }),
+                }
+                try w.writeAll(if (list.tight) " tight\n" else " loose\n");
+                for (list.elements.items) |element| {
+                    try w.splatByteAll(' ', depth * 2 + 2);
+                    try w.writeAll("item");
+                    if (element.task) |done| try w.writeAll(if (done) " [x]" else " [ ]");
+                    try w.writeByte('\n');
+                    try writeBlocks(w, element.children.items, depth + 2);
+                }
+                continue;
+            },
+            .table => |columns| {
+                try w.writeAll("table ");
+                for (columns, 0..) |column, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try w.writeByte(switch (column.alignment) {
+                        .none => '-',
+                        .left => '<',
+                        .center => '=',
+                        .right => '>',
+                    });
+                }
+                try w.writeByte('\n');
+                for (0..columns[0].values.len + 1) |row| {
+                    try w.splatByteAll(' ', depth * 2 + 2);
+                    try w.writeByte('|');
+                    for (columns) |column| {
+                        try w.writeByte(' ');
+                        try writePlain(w, if (row == 0) column.header else column.values[row - 1]);
+                        try w.writeAll(" |");
+                    }
+                    try w.writeByte('\n');
+                }
+                continue;
+            },
+            .footnote, .alert, .container => try w.writeAll(@tagName(node.*)),
+        }
+        try w.writeByte('\n');
+        if (node.* == .heading) try writeBlocks(w, node.heading.children.items, depth);
+    }
+}
+
+const Case = struct { []const u8, []const u8 };
+
+/// Parses each case's text and compares its blocks, after the text, so that a difference names
+/// the case.
+fn expectBlocks(cases: []const Case) !void {
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const text, const expected = case;
+        const nodes = try parse(arena.allocator(), text, .{});
+        var out: std.Io.Writer.Allocating = .init(arena.allocator());
+        try out.writer.print("read: {s}\n", .{text});
+        const head = out.written().len;
+        try writeBlocks(&out.writer, nodes, 0);
+        const want = try std.mem.concat(arena.allocator(), u8, &.{ out.written()[0..head], expected });
+        try std.testing.expectEqualStrings(want, out.written());
+    }
+}
+
+test "tabs" {
+    try expectBlocks(&.{
+        .{ "\tfoo\tbaz\t\tbim", "code: foo\tbaz\t\tbim\n" },
+        .{ "  \tfoo\tbaz\t\tbim", "code: foo\tbaz\t\tbim\n" },
+        .{ "    a\ta\n    ὐ\ta", "code: a\ta\\nὐ\ta\n" },
+        .{ "  - foo\n\n\tbar", "list - loose\n  item\n    p: foo\n    p: bar\n" },
+        .{ "- foo\n\n\t\tbar", "list - loose\n  item\n    p: foo\n    code:   bar\n" },
+        .{ ">\t\tfoo", "quote\n  code:   foo\n" },
+        .{ "    foo\n\tbar", "code: foo\\nbar\n" },
+        .{
+            " - foo\n   - bar\n\t - baz",
+            "list - tight\n  item\n    p: foo\n    list - tight\n      item\n        p: bar\n" ++
+                "        list - tight\n          item\n            p: baz\n",
+        },
+        .{ "#\tFoo", "h1: Foo\n" },
+        .{ "*\t*\t*\t", "hr\n" },
+    });
+}
+
+test "thematic breaks" {
+    try expectBlocks(&.{
+        .{ "***\n---\n___", "hr\nhr\nhr\n" },
+        .{ "+++", "p: +++\n" },
+        .{ "===", "p: ===\n" },
+        .{ "--\n**\n__", "p: --\\n**\\n__\n" },
+        .{ " ***\n  ***\n   ***", "hr\nhr\nhr\n" },
+        .{ "    ***", "code: ***\n" },
+        .{ "Foo\n    ***", "p: Foo\\n***\n" },
+        .{ "_____________________________________", "hr\n" },
+        .{ " - - -", "hr\n" },
+        .{ " **  * ** * ** * **", "hr\n" },
+        .{ "-     -      -      -", "hr\n" },
+        .{ "- - - -    ", "hr\n" },
+        .{ "_ _ _ _ a\n\na------\n\n---a---", "p: _ _ _ _ a\np: a------\np: ---a---\n" },
+        .{ "- foo\n***\n- bar", "list - tight\n  item\n    p: foo\nhr\nlist - tight\n  item\n    p: bar\n" },
+        .{ "Foo\n***\nbar", "p: Foo\nhr\np: bar\n" },
+        .{ "Foo\n---\nbar", "h2: Foo\np: bar\n" },
+        .{ "* Foo\n* * *\n* Bar", "list * tight\n  item\n    p: Foo\nhr\nlist * tight\n  item\n    p: Bar\n" },
+    });
+}
+
+test "ATX headings" {
+    try expectBlocks(&.{
+        .{
+            "# foo\n## foo\n### foo\n#### foo\n##### foo\n###### foo",
+            "h1: foo\nh2: foo\nh3: foo\nh4: foo\nh5: foo\nh6: foo\n",
+        },
+        .{ "####### foo", "p: ####### foo\n" },
+        .{ "#5 bolt\n\n#hashtag", "p: #5 bolt\np: #hashtag\n" },
+        .{ "#                  foo                     ", "h1: foo\n" },
+        .{ " ### foo\n  ## foo\n   # foo", "h3: foo\nh2: foo\nh1: foo\n" },
+        .{ "    # foo", "code: # foo\n" },
+        .{ "foo\n    # bar", "p: foo\\n# bar\n" },
+        .{ "## foo ##\n  ###   bar    ###", "h2: foo\nh3: bar\n" },
+        .{ "# foo ##################################\n##### foo ##", "h1: foo\nh5: foo\n" },
+        .{ "### foo ###     ", "h3: foo\n" },
+        .{ "### foo ### b", "h3: foo ### b\n" },
+        .{ "# foo#", "h1: foo#\n" },
+        .{ "****\n## foo\n****", "hr\nh2: foo\nhr\n" },
+        .{ "Foo bar\n# baz\nBar foo", "p: Foo bar\nh1: baz\np: Bar foo\n" },
+        .{ "## \n#\n### ###", "h2\nh1\nh3\n" },
+        .{ "# a {x}\n## b {y} ##", "h1: a {x}\nh2: b {y}\n" },
+    });
+}
+
+test "setext headings" {
+    try expectBlocks(&.{
+        .{ "Foo bar\n=========\n\nFoo bar\n---------", "h1: Foo bar\nh2: Foo bar\n" },
+        .{ "Foo bar\nbaz\n====", "h1: Foo bar\\nbaz\n" },
+        .{ "  Foo bar\nbaz\t\n====", "h1: Foo bar\\nbaz\n" },
+        .{ "Foo\n-------------------------\n\nFoo\n=", "h2: Foo\nh1: Foo\n" },
+        .{ "   Foo\n---\n\n  Foo\n-----\n\n  Foo\n  ===", "h2: Foo\nh2: Foo\nh1: Foo\n" },
+        .{ "    Foo\n    ---\n\n    Foo\n---", "code: Foo\\n---\\n\\nFoo\nhr\n" },
+        .{ "Foo\n   ----      ", "h2: Foo\n" },
+        .{ "Foo\n    ---", "p: Foo\\n---\n" },
+        .{ "Foo\n= =\n\nFoo\n--- -", "p: Foo\\n= =\np: Foo\nhr\n" },
+        .{ "Foo  \n-----", "h2: Foo\n" },
+        .{ "> Foo\n---", "quote\n  p: Foo\nhr\n" },
+        .{ "> foo\nbar\n===", "quote\n  p: foo\\nbar\\n===\n" },
+        .{ "- Foo\n---", "list - tight\n  item\n    p: Foo\nhr\n" },
+        .{ "Foo\nBar\n---", "h2: Foo\\nBar\n" },
+        .{ "---\nFoo\n---\nBar\n---\nBaz", "hr\nh2: Foo\nh2: Bar\np: Baz\n" },
+        .{ "\n====", "p: ====\n" },
+        .{ "---\n---", "hr\nhr\n" },
+        .{ "    foo\n---", "code: foo\nhr\n" },
+        .{ "> foo\n-----", "quote\n  p: foo\nhr\n" },
+        .{ "Foo\n\nbar\n---\nbaz", "p: Foo\nh2: bar\np: baz\n" },
+        .{ "Foo\nbar\n\n---\n\nbaz", "p: Foo\\nbar\nhr\np: baz\n" },
+        .{ "Foo\nbar\n* * *\nbaz", "p: Foo\\nbar\nhr\np: baz\n" },
+    });
+}
+
+test "indented code blocks" {
+    try expectBlocks(&.{
+        .{ "    a simple\n      indented code block", "code: a simple\\n  indented code block\n" },
+        .{ "  - foo\n\n    bar", "list - loose\n  item\n    p: foo\n    p: bar\n" },
+        .{
+            "1.  foo\n\n    - bar",
+            "list 1. loose\n  item\n    p: foo\n    list - tight\n      item\n        p: bar\n",
+        },
+        .{ "    <a/>\n    *hi*\n\n    - one", "code: <a/>\\n*hi*\\n\\n- one\n" },
+        .{ "    chunk1\n\n    chunk2\n  \n \n \n    chunk3", "code: chunk1\\n\\nchunk2\\n\\n\\n\\nchunk3\n" },
+        .{ "    chunk1\n      \n      chunk2", "code: chunk1\\n  \\n  chunk2\n" },
+        .{ "Foo\n    bar", "p: Foo\\nbar\n" },
+        .{ "    foo\nbar", "code: foo\np: bar\n" },
+        .{
+            "# Heading\n    foo\nHeading\n------\n    foo\n----",
+            "h1: Heading\ncode: foo\nh2: Heading\ncode: foo\nhr\n",
+        },
+        .{ "        foo\n    bar", "code:     foo\\nbar\n" },
+        .{ "\n    \n    foo\n    ", "code: foo\n" },
+        .{ "    foo  ", "code: foo  \n" },
+    });
+}
+
+test "fenced code blocks" {
+    try expectBlocks(&.{
+        .{ "```\n<\n >\n```", "code: <\\n >\n" },
+        .{ "~~~\n<\n >\n~~~", "code: <\\n >\n" },
+        .{ "```\naaa\n~~~\n```", "code: aaa\\n~~~\n" },
+        .{ "~~~\naaa\n```\n~~~", "code: aaa\\n```\n" },
+        .{ "````\naaa\n```\n``````", "code: aaa\\n```\n" },
+        .{ "~~~~\naaa\n~~~\n~~~~", "code: aaa\\n~~~\n" },
+        .{ "```", "code\n" },
+        .{ "`````\n\n```\naaa", "code: \\n```\\naaa\n" },
+        .{ "> ```\n> aaa\n\nbbb", "quote\n  code: aaa\np: bbb\n" },
+        .{ "```\n\n  \n```", "code: \\n  \n" },
+        .{ "```\n```", "code\n" },
+        .{ " ```\n aaa\naaa\n```", "code: aaa\\naaa\n" },
+        .{ "  ```\naaa\n  aaa\naaa\n  ```", "code: aaa\\naaa\\naaa\n" },
+        .{ "   ```\n   aaa\n    aaa\n  aaa\n   ```", "code: aaa\\n aaa\\naaa\n" },
+        .{ "    ```\n    aaa\n    ```", "code: ```\\naaa\\n```\n" },
+        .{ "```\naaa\n  ```", "code: aaa\n" },
+        .{ "   ```\naaa\n  ```", "code: aaa\n" },
+        .{ "```\naaa\n    ```", "code: aaa\\n    ```\n" },
+        .{ "~~~~~~\naaa\n~~~ ~~", "code: aaa\\n~~~ ~~\n" },
+        .{ "foo\n```\nbar\n```\nbaz", "p: foo\ncode: bar\np: baz\n" },
+        .{ "foo\n---\n~~~\nbar\n~~~\n# baz", "h2: foo\ncode: bar\nh1: baz\n" },
+        .{ "```ruby\ndef foo(x)\n  return 3\nend\n```", "code(ruby): def foo(x)\\n  return 3\\nend\n" },
+        .{
+            "~~~~    ruby startline=3 $%@#$\ndef foo(x)\n  return 3\nend\n~~~~~~~",
+            "code(ruby startline=3 $%@#$): def foo(x)\\n  return 3\\nend\n",
+        },
+        .{ "````;\n````", "code(;)\n" },
+        .{ "~~~ aa ``` ~~~\nfoo\n~~~", "code(aa ``` ~~~): foo\n" },
+        .{ "```\n``` aaa\n```", "code: ``` aaa\n" },
+    });
+}
+
+test "a code block knows its language, its fence and whether it is closed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const closed = try parse(arena.allocator(), "  ```zig extra\n  const x = 1;\n   y\n  ```\n", .{});
+    const block = closed[0].code_block;
+    try std.testing.expectEqualStrings("zig", block.language);
+    try std.testing.expectEqualStrings("zig extra", block.info);
+    try std.testing.expectEqual(@as(usize, 2), block.initial_indentation);
+    try std.testing.expectEqual(@as(usize, 3), block.fence_len);
+    try std.testing.expectEqualStrings("const x = 1;", block.lines.items[0]);
+    try std.testing.expectEqualStrings(" y", block.lines.items[1]);
+    try std.testing.expect(block.closed);
+
+    const open = try parse(arena.allocator(), "~~~text\ncontent", .{});
+    try std.testing.expect(!open[0].code_block.closed);
+    try std.testing.expectEqual(@as(usize, 3), open[0].code_block.fence_len);
+
+    const indented = try parse(arena.allocator(), "    code", .{});
+    try std.testing.expect(indented[0].code_block.closed);
+    try std.testing.expectEqual(@as(usize, 0), indented[0].code_block.fence_len);
+    try std.testing.expectEqualStrings("", indented[0].code_block.language);
+}
+
+test "HTML blocks" {
+    try expectBlocks(&.{
+        .{
+            "<table><tr><td>\n<pre>\n**Hello**,\n\n_world_.\n</pre>\n</td></tr></table>",
+            "html: <table><tr><td>\\n<pre>\\n**Hello**,\np: world.\\n</pre>\nhtml: </td></tr></table>\n",
+        },
+        .{ "<div>\n*hello*\n         <foo><a>", "html: <div>\\n*hello*\\n         <foo><a>\n" },
+        .{ "</div>\n*foo*", "html: </div>\\n*foo*\n" },
+        .{ "<DIV CLASS=\"foo\">\n\n*Markdown*\n\n</DIV>", "html: <DIV CLASS=\"foo\">\np: Markdown\nhtml: </DIV>\n" },
+        .{ "<a href=\"foo\">\n*bar*\n</a>", "html: <a href=\"foo\">\\n*bar*\\n</a>\n" },
+        .{ "<!-- foo -->*bar*\n*baz*", "html: <!-- foo -->*bar*\np: baz\n" },
+        .{ "Foo\n<div>\nbar\n</div>", "p: Foo\nhtml: <div>\\nbar\\n</div>\n" },
+        .{ "<div>\nbar\n</div>\n*foo*", "html: <div>\\nbar\\n</div>\\n*foo*\n" },
+        .{ "Foo\n<a href=\"bar\">\nbaz", "p: Foo\\n<a href=\"bar\">\\nbaz\n" },
+        .{ "<style\n  type=\"text/css\">\n\nfoo", "html: <style\\n  type=\"text/css\">\\n\\nfoo\n" },
+        .{ "<pre>\nfoo\n</pre>\n*bar*", "html: <pre>\\nfoo\\n</pre>\np: bar\n" },
+        .{ "  <!-- foo -->\n\n    <!-- foo -->", "html:   <!-- foo -->\ncode: <!-- foo -->\n" },
+        .{ "- <div>\n\n  a\n- b", "list - loose\n  item\n    html: <div>\n    p: a\n  item\n    p: b\n" },
+    });
+}
+
+test "an HTML block knows its kind and whether what its kind ends at ends it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const div = try parse(arena.allocator(), "<div>\n*hello*\n\n*after*\n", .{});
+    try std.testing.expectEqual(@as(u3, 6), div[0].html_block.kind);
+    try std.testing.expect(div[0].html_block.closed);
+
+    const comment = try parse(arena.allocator(), "<!-- a\n\nb -->*c*\nd\n", .{});
+    try std.testing.expectEqual(@as(u3, 2), comment[0].html_block.kind);
+    try std.testing.expect(comment[0].html_block.closed);
+    try std.testing.expectEqual(@as(usize, 3), comment[0].html_block.lines.items.len);
+
+    const open = try parse(arena.allocator(), "<div>\nx", .{});
+    try std.testing.expect(!open[0].html_block.closed);
+
+    for ([_]struct { []const u8, u3 }{
+        .{ "<pre>", 1 },
+        .{ "<?php", 3 },
+        .{ "<!DOCTYPE html>", 4 },
+        .{ "<![CDATA[", 5 },
+        .{ "</div>", 6 },
+        .{ "<a href=\"x\">", 7 },
+        .{ "<custom-tag/>", 7 },
+    }) |case| {
+        const nodes = try parse(arena.allocator(), case[0], .{});
+        try std.testing.expectEqual(case[1], nodes[0].html_block.kind);
+    }
+
+    // The seventh kind can't interrupt a paragraph, and a tag with text after it starts none.
+    try expectBlocks(&.{
+        .{ "Foo\n<a href=\"bar\">\nbaz\n", "p: Foo\\n<a href=\"bar\">\\nbaz\n" },
+        .{ "<a href=\"x\"> text", "p: <a href=\"x\"> text\n" },
+        .{ "    <div>", "code: <div>\n" },
+        .{ "<>", "p: <>\n" },
+    });
+}
+
+test "link reference definitions" {
+    try expectBlocks(&.{
+        .{ "[foo]: /url \"title\"\n\n[foo]", "def [foo]: /url \"title\"\np: [foo]\n" },
+        .{ "   [foo]: \n      /url  \n           'the title'  \n\n[foo]", "def [foo]: /url \"the title\"\np: [foo]\n" },
+        .{ "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]", "def [Foo bar]: my url \"title\"\np: [Foo bar]\n" },
+        .{
+            "[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]",
+            "def [foo]: /url \"\\ntitle\\nline1\\nline2\\n\"\np: [foo]\n",
+        },
+        .{
+            "[foo]: /url 'title\n\nwith blank line'\n\n[foo]",
+            "p: [foo]: /url 'title\np: with blank line'\np: [foo]\n",
+        },
+        .{ "[foo]:\n/url\n\n[foo]", "def [foo]: /url\np: [foo]\n" },
+        .{ "[foo]:\n\n[foo]", "p: [foo]:\np: [foo]\n" },
+        .{ "[foo]: <>\n\n[foo]", "def [foo]: \np: [foo]\n" },
+        .{ "[foo]: <bar>(baz)\n\n[foo]", "p: [foo]: <bar>(baz)\np: [foo]\n" },
+        .{ "[foo]: /url\\bar\\*baz \"foo\\\"bar\\baz\"", "def [foo]: /url\\bar\\*baz \"foo\\\"bar\\baz\"\n" },
+        .{ "[foo]: /url \"title\" ok", "p: [foo]: /url \"title\" ok\n" },
+        .{ "[foo]: /url\n\"title\" ok", "def [foo]: /url\np: \"title\" ok\n" },
+        .{ "    [foo]: /url \"title\"\n\n[foo]", "code: [foo]: /url \"title\"\np: [foo]\n" },
+        .{ "```\n[foo]: /url\n```\n\n[foo]", "code: [foo]: /url\np: [foo]\n" },
+        .{ "Foo\n[bar]: /baz\n\n[bar]", "p: Foo\\n[bar]: /baz\np: [bar]\n" },
+        .{ "# [Foo]\n[foo]: /url\n> bar", "h1: [Foo]\ndef [foo]: /url\nquote\n  p: bar\n" },
+        .{ "[foo]: /url\nbar\n===\n[foo]", "def [foo]: /url\nh1: bar\np: [foo]\n" },
+        .{ "[foo]: /url\n===\n[foo]", "def [foo]: /url\np: ===\\n[foo]\n" },
+        .{
+            "[foo]: /foo-url \"foo\"\n[bar]: /bar-url\n  \"bar\"\n[baz]: /baz-url\n\n[foo],\n[bar],\n[baz]",
+            "def [foo]: /foo-url \"foo\"\ndef [bar]: /bar-url \"bar\"\ndef [baz]: /baz-url\n" ++
+                "p: [foo],\\n[bar],\\n[baz]\n",
+        },
+        .{ "[foo]\n\n> [foo]: /url", "p: [foo]\nquote\n  def [foo]: /url\n" },
+        .{ "[a]: /u\n[b]: /v\nc", "def [a]: /u\ndef [b]: /v\np: c\n" },
+        .{ "[x]:/u (t)", "def [x]: /u \"t\"\n" },
+        .{ "[]: /url", "p: []: /url\n" },
+        .{ "[ ]: /url", "p: [ ]: /url\n" },
+        .{ "[a[b]: /url", "p: [a[b]: /url\n" },
+        .{ "[foo] : /url", "p: [foo] : /url\n" },
+        .{ "[^1]: a footnote", "p: [^1]: a footnote\n" },
+    });
+}
+
+test "paragraphs and blank lines" {
+    try expectBlocks(&.{
+        .{ "aaa\n\nbbb", "p: aaa\np: bbb\n" },
+        .{ "aaa\nbbb\n\nccc\nddd", "p: aaa\\nbbb\np: ccc\\nddd\n" },
+        .{ "aaa\n\n\nbbb", "p: aaa\np: bbb\n" },
+        .{ "  aaa\n bbb", "p: aaa\\nbbb\n" },
+        .{ "aaa\n             bbb\n                                       ccc", "p: aaa\\nbbb\\nccc\n" },
+        .{ "   aaa\nbbb", "p: aaa\\nbbb\n" },
+        .{ "    aaa\nbbb", "code: aaa\np: bbb\n" },
+        .{ "aaa     \nbbb     ", "p: aaa     \\nbbb\n" },
+        .{ "  \n\naaa\n  \n\n# aaa\n\n  ", "p: aaa\nh1: aaa\n" },
+        .{ "a\r\nb\r\n\r\nc\rd", "p: a\\nb\np: c\\nd\n" },
+        .{ "", "" },
+        .{ "\n\n  \n", "" },
+    });
+}
+
+test "block quotes" {
+    const foo_bar_baz = "quote\n  h1: Foo\n  p: bar\\nbaz\n";
+    try expectBlocks(&.{
+        .{ "> # Foo\n> bar\n> baz", foo_bar_baz },
+        .{ "># Foo\n>bar\n> baz", foo_bar_baz },
+        .{ "   > # Foo\n   > bar\n > baz", foo_bar_baz },
+        .{ "    > # Foo\n    > bar\n    > baz", "code: > # Foo\\n> bar\\n> baz\n" },
+        .{ "> # Foo\n> bar\nbaz", foo_bar_baz },
+        .{ "> bar\nbaz\n> foo", "quote\n  p: bar\\nbaz\\nfoo\n" },
+        .{ "> foo\n---", "quote\n  p: foo\nhr\n" },
+        .{ "> - foo\n- bar", "quote\n  list - tight\n    item\n      p: foo\nlist - tight\n  item\n    p: bar\n" },
+        .{ ">     foo\n    bar", "quote\n  code: foo\ncode: bar\n" },
+        .{ "> ```\nfoo\n```", "quote\n  code\np: foo\ncode\n" },
+        .{ "> foo\n    - bar", "quote\n  p: foo\\n- bar\n" },
+        .{ ">", "quote\n" },
+        .{ ">\n>  \n> ", "quote\n" },
+        .{ ">\n> foo\n>  ", "quote\n  p: foo\n" },
+        .{ "> foo\n\n> bar", "quote\n  p: foo\nquote\n  p: bar\n" },
+        .{ "> foo\n> bar", "quote\n  p: foo\\nbar\n" },
+        .{ "> foo\n>\n> bar", "quote\n  p: foo\n  p: bar\n" },
+        .{ "foo\n> bar", "p: foo\nquote\n  p: bar\n" },
+        .{ "> aaa\n***\n> bbb", "quote\n  p: aaa\nhr\nquote\n  p: bbb\n" },
+        .{ "> bar\nbaz", "quote\n  p: bar\\nbaz\n" },
+        .{ "> bar\n\nbaz", "quote\n  p: bar\np: baz\n" },
+        .{ "> bar\n>\nbaz", "quote\n  p: bar\np: baz\n" },
+        .{ "> > > foo\nbar", "quote\n  quote\n    quote\n      p: foo\\nbar\n" },
+        .{ ">>> foo\n> bar\n>>baz", "quote\n  quote\n    quote\n      p: foo\\nbar\\nbaz\n" },
+        .{ ">     code\n\n>    not code", "quote\n  code: code\nquote\n  p: not code\n" },
+    });
+}
+
+test "list items" {
+    try expectBlocks(&.{
+        .{
+            "A paragraph\nwith two lines.\n\n    indented code\n\n> A block quote.",
+            "p: A paragraph\\nwith two lines.\ncode: indented code\nquote\n  p: A block quote.\n",
+        },
+        .{
+            "1.  A paragraph\n    with two lines.\n\n        indented code\n\n    > A block quote.",
+            "list 1. loose\n  item\n    p: A paragraph\\nwith two lines.\n    code: indented code\n" ++
+                "    quote\n      p: A block quote.\n",
+        },
+        .{ "- one\n\n two", "list - tight\n  item\n    p: one\np: two\n" },
+        .{ "- one\n\n  two", "list - loose\n  item\n    p: one\n    p: two\n" },
+        .{ " -    one\n\n     two", "list - tight\n  item\n    p: one\ncode:  two\n" },
+        .{ " -    one\n\n      two", "list - loose\n  item\n    p: one\n    p: two\n" },
+        .{
+            "   > > 1.  one\n>>\n>>     two",
+            "quote\n  quote\n    list 1. loose\n      item\n        p: one\n        p: two\n",
+        },
+        .{ ">>- one\n>>\n  >  > two", "quote\n  quote\n    list - tight\n      item\n        p: one\n    p: two\n" },
+        .{ "-one\n\n2.two", "p: -one\np: 2.two\n" },
+        .{ "- foo\n\n\n  bar", "list - loose\n  item\n    p: foo\n    p: bar\n" },
+        .{
+            "1.  foo\n\n    ```\n    bar\n    ```\n\n    baz\n\n    > bam",
+            "list 1. loose\n  item\n    p: foo\n    code: bar\n    p: baz\n    quote\n      p: bam\n",
+        },
+        .{ "- Foo\n\n      bar\n\n\n      baz", "list - loose\n  item\n    p: Foo\n    code: bar\\n\\n\\nbaz\n" },
+        .{ "123456789. ok", "list 123456789. tight\n  item\n    p: ok\n" },
+        .{ "1234567890. not ok", "p: 1234567890. not ok\n" },
+        .{ "0. ok", "list 0. tight\n  item\n    p: ok\n" },
+        .{ "003. ok", "list 3. tight\n  item\n    p: ok\n" },
+        .{ "-1. not ok", "p: -1. not ok\n" },
+        .{ "- foo\n\n      bar", "list - loose\n  item\n    p: foo\n    code: bar\n" },
+        .{ "  10.  foo\n\n           bar", "list 10. loose\n  item\n    p: foo\n    code: bar\n" },
+        .{ "   foo\n\nbar", "p: foo\np: bar\n" },
+        .{ "-    foo\n\n  bar", "list - tight\n  item\n    p: foo\np: bar\n" },
+        .{ "-  foo\n\n   bar", "list - loose\n  item\n    p: foo\n    p: bar\n" },
+        .{
+            "-\n  foo\n-\n  ```\n  bar\n  ```\n-\n      baz",
+            "list - tight\n  item\n    p: foo\n  item\n    code: bar\n  item\n    code: baz\n",
+        },
+        .{ "-   \n  foo", "list - tight\n  item\n    p: foo\n" },
+        .{ "-\n\n  foo", "list - tight\n  item\np: foo\n" },
+        .{ "- foo\n-\n- bar", "list - tight\n  item\n    p: foo\n  item\n  item\n    p: bar\n" },
+        .{ "- foo\n-   \n- bar", "list - tight\n  item\n    p: foo\n  item\n  item\n    p: bar\n" },
+        .{ "1. foo\n2.\n3. bar", "list 1. tight\n  item\n    p: foo\n  item\n  item\n    p: bar\n" },
+        .{ "*", "list * tight\n  item\n" },
+        .{ "foo\n*\n\nfoo\n1.", "p: foo\\n*\np: foo\\n1.\n" },
+        .{ " 1.  A paragraph\n     with two lines.", "list 1. tight\n  item\n    p: A paragraph\\nwith two lines.\n" },
+        .{
+            "- foo\n  - bar\n    - baz\n      - boo",
+            "list - tight\n  item\n    p: foo\n    list - tight\n      item\n        p: bar\n" ++
+                "        list - tight\n          item\n            p: baz\n            list - tight\n" ++
+                "              item\n                p: boo\n",
+        },
+        .{
+            "- foo\n - bar\n  - baz\n   - boo",
+            "list - tight\n  item\n    p: foo\n  item\n    p: bar\n  item\n    p: baz\n  item\n    p: boo\n",
+        },
+        .{ "10) foo\n    - bar", "list 10) tight\n  item\n    p: foo\n    list - tight\n      item\n        p: bar\n" },
+        .{ "10) foo\n   - bar", "list 10) tight\n  item\n    p: foo\nlist - tight\n  item\n    p: bar\n" },
+        .{ "- - foo", "list - tight\n  item\n    list - tight\n      item\n        p: foo\n" },
+        .{
+            "1. - 2. foo",
+            "list 1. tight\n  item\n    list - tight\n      item\n        list 2. tight\n" ++
+                "          item\n            p: foo\n",
+        },
+        .{ "- # Foo\n- Bar\n  ---\n  baz", "list - tight\n  item\n    h1: Foo\n  item\n    h2: Bar\n    p: baz\n" },
+    });
+}
+
+test "lists" {
+    try expectBlocks(&.{
+        .{
+            "- foo\n- bar\n+ baz",
+            "list - tight\n  item\n    p: foo\n  item\n    p: bar\nlist + tight\n  item\n    p: baz\n",
+        },
+        .{
+            "1. foo\n2. bar\n3) baz",
+            "list 1. tight\n  item\n    p: foo\n  item\n    p: bar\nlist 3) tight\n  item\n    p: baz\n",
+        },
+        .{ "Foo\n- bar\n- baz", "p: Foo\nlist - tight\n  item\n    p: bar\n  item\n    p: baz\n" },
+        .{
+            "The number of windows in my house is\n14.  The number of doors is 6.",
+            "p: The number of windows in my house is\\n14.  The number of doors is 6.\n",
+        },
+        .{
+            "The number of windows in my house is\n1.  The number of doors is 6.",
+            "p: The number of windows in my house is\nlist 1. tight\n  item\n    p: The number of doors is 6.\n",
+        },
+        .{ "- foo\n\n- bar\n\n\n- baz", "list - loose\n  item\n    p: foo\n  item\n    p: bar\n  item\n    p: baz\n" },
+        .{
+            "- foo\n  - bar\n    - baz\n\n\n      bim",
+            "list - tight\n  item\n    p: foo\n    list - tight\n      item\n        p: bar\n" ++
+                "        list - loose\n          item\n            p: baz\n            p: bim\n",
+        },
+        .{
+            "- a\n - b\n  - c\n   - d\n  - e\n - f\n- g",
+            "list - tight\n  item\n    p: a\n  item\n    p: b\n  item\n    p: c\n  item\n    p: d\n" ++
+                "  item\n    p: e\n  item\n    p: f\n  item\n    p: g\n",
+        },
+        .{ "1. a\n\n  2. b\n\n   3. c", "list 1. loose\n  item\n    p: a\n  item\n    p: b\n  item\n    p: c\n" },
+        .{
+            "- a\n - b\n  - c\n   - d\n    - e",
+            "list - tight\n  item\n    p: a\n  item\n    p: b\n  item\n    p: c\n  item\n    p: d\\n- e\n",
+        },
+        .{ "1. a\n\n  2. b\n\n    3. c", "list 1. loose\n  item\n    p: a\n  item\n    p: b\ncode: 3. c\n" },
+        .{ "- a\n- b\n\n- c", "list - loose\n  item\n    p: a\n  item\n    p: b\n  item\n    p: c\n" },
+        .{ "* a\n*\n\n* c", "list * loose\n  item\n    p: a\n  item\n  item\n    p: c\n" },
+        .{ "- a\n- b\n\n  c\n- d", "list - loose\n  item\n    p: a\n  item\n    p: b\n    p: c\n  item\n    p: d\n" },
+        .{
+            "- a\n- b\n\n  [ref]: /url\n- d",
+            "list - loose\n  item\n    p: a\n  item\n    p: b\n    def [ref]: /url\n  item\n    p: d\n",
+        },
+        .{
+            "- a\n- ```\n  b\n\n\n  ```\n- c",
+            "list - tight\n  item\n    p: a\n  item\n    code: b\\n\\n\n  item\n    p: c\n",
+        },
+        .{
+            "- a\n  - b\n\n    c\n- d",
+            "list - tight\n  item\n    p: a\n    list - loose\n      item\n        p: b\n        p: c\n" ++
+                "  item\n    p: d\n",
+        },
+        .{ "* a\n  > b\n  >\n* c", "list * tight\n  item\n    p: a\n    quote\n      p: b\n  item\n    p: c\n" },
+        .{
+            "- a\n  > b\n  ```\n  c\n  ```\n- d",
+            "list - tight\n  item\n    p: a\n    quote\n      p: b\n    code: c\n  item\n    p: d\n",
+        },
+        .{ "- a", "list - tight\n  item\n    p: a\n" },
+        .{ "- a\n  - b", "list - tight\n  item\n    p: a\n    list - tight\n      item\n        p: b\n" },
+        .{ "1. ```\n   foo\n   ```\n\n   bar", "list 1. loose\n  item\n    code: foo\n    p: bar\n" },
+        .{
+            "* foo\n  * bar\n\n  baz",
+            "list * loose\n  item\n    p: foo\n    list * tight\n      item\n        p: bar\n    p: baz\n",
+        },
+        .{
+            "- a\n  - b\n  - c\n\n- d\n  - e\n  - f",
+            "list - loose\n  item\n    p: a\n    list - tight\n      item\n        p: b\n      item\n        p: c\n" ++
+                "  item\n    p: d\n    list - tight\n      item\n        p: e\n      item\n        p: f\n",
+        },
+    });
+}
+
+test "task list items" {
+    try expectBlocks(&.{
+        .{ "- [ ] foo\n- [x] bar", "list - tight\n  item [ ]\n    p: foo\n  item [x]\n    p: bar\n" },
+        .{ "- [X] bar", "list - tight\n  item [x]\n    p: bar\n" },
+        .{
+            "- [x] foo\n  - [ ] bar\n  - [x] baz\n- [ ] bim",
+            "list - tight\n  item [x]\n    p: foo\n    list - tight\n      item [ ]\n        p: bar\n" ++
+                "      item [x]\n        p: baz\n  item [ ]\n    p: bim\n",
+        },
+        .{ "- [ ]foo", "list - tight\n  item\n    p: [ ]foo\n" },
+        .{ "- [a] foo", "list - tight\n  item\n    p: [a] foo\n" },
+        .{ "- [\t] foo", "list - tight\n  item\n    p: [\t] foo\n" },
+        .{ "> - [ ] a", "quote\n  list - tight\n    item [ ]\n      p: a\n" },
+        .{ "1. [ ] a", "list 1. tight\n  item [ ]\n    p: a\n" },
+        .{ "- [ ]", "list - tight\n  item [ ]\n" },
+        .{ "- [ ]\n  foo", "list - tight\n  item [ ]\n    p: foo\n" },
+        .{ "- [x] a\n\n  b", "list - loose\n  item [x]\n    p: a\n    p: b\n" },
+        .{ "- \n  [x] a", "list - tight\n  item [x]\n    p: a\n" },
+        .{ "- > [x] a", "list - tight\n  item\n    quote\n      p: [x] a\n" },
+    });
+}
+
+test "tables" {
+    try expectBlocks(&.{
+        .{ "| foo | bar |\n| --- | --- |\n| baz | bim |", "table -,-\n  | foo | bar |\n  | baz | bim |\n" },
+        .{ "| abc | defghi |\n:-: | -----------:\nbar | baz", "table =,>\n  | abc | defghi |\n  | bar | baz |\n" },
+        .{
+            "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |",
+            "table -\n  | f|oo |\n  | b `|` az |\n  | b | im |\n",
+        },
+        .{
+            "| abc | def |\n| --- | --- |\n| bar | baz |\n> bar",
+            "table -,-\n  | abc | def |\n  | bar | baz |\nquote\n  p: bar\n",
+        },
+        .{
+            "| abc | def |\n| --- | --- |\n| bar | baz |\nbar\n\nbar",
+            "table -,-\n  | abc | def |\n  | bar | baz |\n  | bar |  |\np: bar\n",
+        },
+        .{ "| abc | def |\n| --- |\n| bar |", "p: | abc | def |\\n| --- |\\n| bar |\n" },
+        .{
+            "| abc | def |\n| --- | --- |\n| bar |\n| bar | baz | boo |",
+            "table -,-\n  | abc | def |\n  | bar |  |\n  | bar | baz |\n",
+        },
+        .{ "| abc | def |\n| --- | --- |", "table -,-\n  | abc | def |\n" },
+        .{ "| a | b | c | d |\n| - | :- | -: | :-: |", "table -,<,>,=\n  | a | b | c | d |\n" },
+        .{
+            "A | B\n--- | ---\none | two\n# Heading | suffix",
+            "table -,-\n  | A | B |\n  | one | two |\nh1: Heading | suffix\n",
+        },
+        .{
+            "- a\n\n  | x |\n  |:--|\n  | y |",
+            "list - loose\n  item\n    p: a\n    table <\n      | x |\n      | y |\n",
+        },
+        .{ "> | x |\n> | - |\n> | y |\n\nz", "quote\n  table -\n    | x |\n    | y |\np: z\n" },
+        .{ "| a |\n| - |\n- b", "table -\n  | a |\nlist - tight\n  item\n    p: b\n" },
+        .{ "> | x |\n> | - |\n| y |", "quote\n  table -\n    | x |\np: | y |\n" },
+        .{ "| a |\n| - |\n2. b", "table -\n  | a |\nlist 2. tight\n  item\n    p: b\n" },
+        .{ "| a |\n| - |\n    b", "table -\n  | a |\ncode: b\n" },
+        .{ "| a |\n| - |\n|", "table -\n  | a |\np: |\n" },
+        .{ "| a |\n| - |\nb\n===", "table -\n  | a |\n  | b |\n  | === |\n" },
+        .{ "a\n| x |\n| - |", "p: a\ntable -\n  | x |\n" },
+        .{ "a\n:--", "table <\n  | a |\n" },
+        .{ "| a |\n---", "h2: | a |\n" },
+        .{ "| a |\n| -:- |", "p: | a |\\n| -:- |\n" },
+        .{ "- a | b\n  :-- | --", "list - tight\n  item\n    table <,-\n      | a | b |\n" },
+        .{ "a | b\n- | -", "p: a | b\nlist - tight\n  item\n    p: | -\n" },
+        .{ "left | right\nordinary text", "p: left | right\\nordinary text\n" },
+        .{ "A | B\n-:- | ---", "p: A | B\\n-:- | ---\n" },
+        .{
+            "A | B\n--- | --- | ---\nC | D | E\n--- | --- | ---",
+            "p: A | B\\n--- | --- | ---\\nC | D | E\\n--- | --- | ---\n",
+        },
+        .{ "a\\|b | c\n--- | ---", "table -,-\n  | a|b | c |\n" },
+        .{ "a\\\\|b | c\n--- | ---", "table -,-\n  | a\\|b | c |\n" },
+    });
+}
+
+test "tables pad missing cells, leave out extra ones, and split cells at every pipe not escaped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const nodes = try parse(arena.allocator(), "A | B\n--- | ---\n| one |\ntwo | value | ignored\n`a|b` | c\n", .{});
+    const columns = nodes[0].table;
+    try std.testing.expectEqual(@as(usize, 3), columns[0].values.len);
+    try expectDefaultSection(columns[0].values[0], "one");
+    try std.testing.expectEqual(@as(usize, 0), columns[1].values[0].len);
+    try expectDefaultSection(columns[1].values[1], "value");
+    // A pipe in a code span parts cells too, as in GitHub's tables.
+    try expectDefaultSection(columns[0].values[2], "`a");
+    try expectDefaultSection(columns[1].values[2], "b`");
+}
+
+test "sections: a heading holds what follows it up to the next heading of its level or above" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const nodes = try parse(arena.allocator(), "intro\n# one\na\n## two\nb\n### three\n# four\n> # in\n> c\n", .{});
+    try std.testing.expectEqual(@as(usize, 3), nodes.len);
+    try expectDefaultText(nodes[0], "intro");
+    const one = nodes[1].heading;
+    try std.testing.expect(one.parent == null);
+    try std.testing.expectEqual(@as(usize, 2), one.children.items.len);
+    const two = one.children.items[1];
+    try std.testing.expect(two.heading.parent == nodes[1]);
+    try std.testing.expectEqual(@as(usize, 2), two.heading.children.items.len);
+    try std.testing.expect(two.heading.children.items[1].heading.parent == two);
+    const four = nodes[2].heading;
+    try std.testing.expectEqual(@as(usize, 1), four.children.items.len);
+    // A heading in a quote holds what follows it in the quote.
+    const quote = four.children.items[0].block_quote.items;
+    try std.testing.expectEqual(@as(usize, 1), quote.len);
+    try expectDefaultText(quote[0].heading.children.items[0], "c");
+
+    const setext = try parse(arena.allocator(), "# first\nsecond\n===\n", .{});
+    try std.testing.expectEqual(@as(usize, 2), setext.len);
+    try std.testing.expect(setext[1].heading.parent == null);
+}
+
+fn expectSource(buffer: []const u8, source: Source, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, buffer[source.start..source.end]);
+}
+
+test "each node knows where it starts and ends in the source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const buffer = "\xEF\xBB\xBF# a\r\nb\r\nc\r\n\r\n- d\n\n  e\n  - f\n\n```\nx\n```\n" ++
+        "A | B\n--- | ---\n1 | 2\n<div>\ng\n\n[r]: /u\ntitle\n---\n    code\n\n\n";
+    const nodes = try parse(arena.allocator(), buffer, .{});
+    try std.testing.expectEqual(@as(usize, 1), nodes.len);
+    try expectSource(buffer, sourceOf(nodes[0]), "# a");
+    const children = nodes[0].heading.children.items;
+    try std.testing.expectEqual(@as(usize, 7), children.len);
+    try expectSource(buffer, sourceOf(children[0]), "b\r\nc");
+    try expectSource(buffer, sourceOf(children[1]), "- d\n\n  e\n  - f");
+    const d = children[1].list.elements.items[0];
+    try expectSource(buffer, elementSourceOf(d), "- d\n\n  e\n  - f");
+    try expectSource(buffer, sourceOf(d.children.items[0]), "d");
+    try expectSource(buffer, sourceOf(d.children.items[1]), "e");
+    const f = d.children.items[2];
+    try expectSource(buffer, sourceOf(f), "- f");
+    try expectSource(buffer, elementSourceOf(f.list.elements.items[0]), "- f");
+    try expectSource(buffer, sourceOf(children[2]), "```\nx\n```");
+    try expectSource(buffer, sourceOf(children[3]), "A | B\n--- | ---\n1 | 2");
+    try expectSource(buffer, sourceOf(children[4]), "<div>\ng");
+    try expectSource(buffer, sourceOf(children[5]), "[r]: /u");
+    try expectSource(buffer, sourceOf(children[6]), "title\n---");
+    try expectSource(buffer, sourceOf(children[6].heading.children.items[0]), "    code");
+}
+
+test "a node in a container starts where the container's markers end" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const buffer = "> a\n>> b\n> ```\n> c\n> ```\n\n  > - [x] d\n  >   e\n\nf\n| g |\n| - |\n";
+    const nodes = try parse(arena.allocator(), buffer, .{});
+    try std.testing.expectEqual(@as(usize, 4), nodes.len);
+    try expectSource(buffer, sourceOf(nodes[0]), "> a\n>> b\n> ```\n> c\n> ```");
+    const items = nodes[0].block_quote.items;
+    try expectSource(buffer, sourceOf(items[0]), "a");
+    try expectSource(buffer, sourceOf(items[1]), "> b");
+    try expectSource(buffer, sourceOf(items[1].block_quote.items[0]), "b");
+    try expectSource(buffer, sourceOf(items[2]), "```\n> c\n> ```");
+    try expectSource(buffer, sourceOf(nodes[1]), "  > - [x] d\n  >   e");
+    const list = nodes[1].block_quote.items[0];
+    try expectSource(buffer, sourceOf(list), "- [x] d\n  >   e");
+    const element = list.list.elements.items[0];
+    try expectSource(buffer, elementSourceOf(element), "- [x] d\n  >   e");
+    // A task's marker is in its paragraph's source.
+    try expectSource(buffer, sourceOf(element.children.items[0]), "[x] d\n  >   e");
+    try expectSource(buffer, sourceOf(nodes[2]), "f");
+    try expectSource(buffer, sourceOf(nodes[3]), "| g |\n| - |");
+}
+
+test "definitions over lines have the source of their lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const buffer = "[a]:\n  /u\n  'b'\n[c]: /v\nd\ne\n";
+    const nodes = try parse(arena.allocator(), buffer, .{});
+    try std.testing.expectEqual(@as(usize, 3), nodes.len);
+    try expectSource(buffer, sourceOf(nodes[0]), "[a]:\n  /u\n  'b'");
+    try expectSource(buffer, sourceOf(nodes[1]), "[c]: /v");
+    try expectSource(buffer, sourceOf(nodes[2]), "d\ne");
+}
 
 test "plain text and UTF-8 BOM" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -116,6 +1229,7 @@ test "plain text and UTF-8 BOM" {
     const nodes = try parse(arena.allocator(), "\xEF\xBB\xBFhello", .{});
     try std.testing.expectEqual(@as(usize, 1), nodes.len);
     try expectDefaultText(nodes[0], "hello");
+    try std.testing.expectEqual(@as(usize, 3), sourceOf(nodes[0]).start);
 }
 
 test "unclosed links and images are text" {
@@ -142,7 +1256,8 @@ test "colons in prose are not emoji shortcodes" {
     try std.testing.expectEqual(@as(usize, 0), countSectionTag(linked[0].text, .emoji_shortcode));
     try std.testing.expectEqual(@as(usize, 1), countSectionTag(linked[0].text, .link));
 
-    for ([_][]const u8{ "a: b: c", "time 10:30:00", "x :a b: y", "a:smile:b", "x:+1:", "center :-: or :---:" }) |source| {
+    const prose = [_][]const u8{ "a: b: c", "time 10:30:00", "x :a b: y", "a:smile:b", "x:+1:", "center :-: or :---:" };
+    for (prose) |source| {
         const nodes = try parse(arena.allocator(), source, .{});
         try expectTextContent(nodes[0], source);
     }
@@ -155,7 +1270,10 @@ test "style delimiters need text on their inner side" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    for ([_][]const u8{ "2 * 3 * 4", "a ** b ** c", "my_var_name and other_var", "a == b == c", "a ~~ b ~~ c", "x_[a](b)" }) |source| {
+    const plain = [_][]const u8{
+        "2 * 3 * 4", "a ** b ** c", "my_var_name and other_var", "a == b == c", "a ~~ b ~~ c", "x_[a](b)",
+    };
+    for (plain) |source| {
         const nodes = try parse(arena.allocator(), source, .{});
         try std.testing.expectEqual(@as(usize, 0), countSectionTag(nodes[0].text, .italic));
         try std.testing.expectEqual(@as(usize, 0), countSectionTag(nodes[0].text, .bold));
@@ -198,14 +1316,14 @@ test "link text and urls may contain balanced brackets" {
     try expectTextContentSections(link.title, "see [1] here");
 }
 
-test "out of memory while parsing links is reported" {
+test "out of memory while parsing is reported" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var failing: FailOnceAllocator = .{ .parent = arena.allocator(), .fail_index = fail_index };
 
-        const result = parse(failing.allocator(), "x [a](b) ![c](d) y", .{});
+        const result = parse(failing.allocator(), "x [a](b) ![c](d) y\n\n> - [x] e\n>   f\n\n| g |\n| - |\n", .{});
         if (!failing.failed) {
             const nodes = try result;
             try std.testing.expect(nodes[0].text[1] == .link);
@@ -216,211 +1334,18 @@ test "out of memory while parsing links is reported" {
     }
 }
 
-test "blank lines separate paragraphs outside headings too" {
+test "a paragraph's lines are its text, joined by line feeds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const nodes = try parse(arena.allocator(), "one\ntwo\n\nthree\n", .{});
-    try std.testing.expectEqual(@as(usize, 4), nodes.len);
-    try expectDefaultText(nodes[0], "one");
-    try expectDefaultText(nodes[1], "two");
-    try std.testing.expect(nodes[2].* == .line_break);
-    try expectDefaultText(nodes[3], "three");
-}
-
-test "CRLF preserves the final character" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "first\r\nsecond\r\n", .{});
+    const nodes = try parse(arena.allocator(), "one\n  two  \nthree  \n\nfour\r\nfive\r\n", .{});
     try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try expectDefaultText(nodes[0], "first");
-    try expectDefaultText(nodes[1], "second");
-}
+    try expectDefaultText(nodes[0], "one\ntwo  \nthree");
+    try expectDefaultText(nodes[1], "four\nfive");
 
-test "CRLF blank lines reset block state" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const table_nodes = try parse(arena.allocator(), "A | B\r\n--- | ---\r\none | two\r\n\r\nafter | text\r\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), table_nodes.len);
-    try std.testing.expect(table_nodes[0].* == .table);
-    try expectDefaultText(table_nodes[1], "after | text");
-
-    const heading_nodes = try parse(arena.allocator(), "# heading\r\nparagraph\r\n\r\nnext\r\n", .{});
-    const children = heading_nodes[0].heading.children.items;
-    try std.testing.expectEqual(@as(usize, 3), children.len);
-    try std.testing.expect(children[1].* == .line_break);
-}
-
-test "ATX headings support all levels and custom ids" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\# one
-        \\## two
-        \\### three
-        \\#### four
-        \\##### five
-        \\###### six {custom-id}
-    , .{});
-
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    var node = nodes[0];
-    for (1..7) |level| {
-        try std.testing.expect(node.* == .heading);
-        try std.testing.expectEqual(@as(u8, @intCast(level)), node.heading.level);
-        if (level == 6) {
-            try std.testing.expectEqualStrings("custom-id", node.heading.id.?);
-            try expectDefaultSection(node.heading.text, "six");
-        } else {
-            try std.testing.expectEqual(@as(usize, 1), node.heading.children.items.len);
-            node = node.heading.children.items[0];
-        }
-    }
-}
-
-test "same-level headings are siblings" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "# first\n# second\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try std.testing.expect(nodes[0].* == .heading);
-    try std.testing.expect(nodes[1].* == .heading);
-    try std.testing.expect(nodes[0].heading.parent == null);
-    try std.testing.expect(nodes[1].heading.parent == null);
-}
-
-test "content belongs to its nearest heading" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "# parent\nintro\n## child\ndetail\n", .{});
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    try std.testing.expectEqual(@as(usize, 2), nodes[0].heading.children.items.len);
-    try expectDefaultText(nodes[0].heading.children.items[0], "intro");
-    const child = nodes[0].heading.children.items[1];
-    try std.testing.expect(child.* == .heading);
-    try std.testing.expect(child.heading.parent == nodes[0]);
-    try std.testing.expectEqual(@as(usize, 1), child.heading.children.items.len);
-    try expectDefaultText(child.heading.children.items[0], "detail");
-}
-
-test "blank line after heading text creates a line break" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "# heading\nparagraph\n\nnext\n", .{});
-    const children = nodes[0].heading.children.items;
-    try std.testing.expectEqual(@as(usize, 3), children.len);
-    try std.testing.expect(children[1].* == .line_break);
-}
-
-test "whitespace-only lines are blank" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "first\n   \n\t\nsecond\n", .{});
-    try std.testing.expectEqual(@as(usize, 3), nodes.len);
-    try expectDefaultText(nodes[0], "first");
-    try std.testing.expect(nodes[1].* == .line_break);
-    try expectDefaultText(nodes[2], "second");
-}
-
-test "whitespace-only lines reset block state" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const table_nodes = try parse(arena.allocator(), "A | B\n--- | ---\none | two\n   \nafter | text\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), table_nodes.len);
-    try std.testing.expectEqual(@as(usize, 1), table_nodes[0].table[0].values.len);
-    try expectDefaultText(table_nodes[1], "after | text");
-
-    const heading_nodes = try parse(arena.allocator(), "# heading\nparagraph\n\t\nnext\n", .{});
-    try std.testing.expect(heading_nodes[0].heading.children.items[1].* == .line_break);
-}
-
-test "setext headings" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const level_one = try parse(arena.allocator(), "title\n=====\n", .{});
-    try std.testing.expect(level_one[0].* == .heading);
-    try std.testing.expectEqual(@as(u8, 1), level_one[0].heading.level);
-    try expectDefaultSection(level_one[0].heading.text, "title");
-
-    const level_two = try parse(arena.allocator(), "subtitle\n-----\n", .{});
-    try std.testing.expect(level_two[0].* == .heading);
-    try std.testing.expectEqual(@as(u8, 2), level_two[0].heading.level);
-    try expectDefaultSection(level_two[0].heading.text, "subtitle");
-}
-
-test "setext headings require adjacency and follow heading hierarchy" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const separated = try parse(arena.allocator(), "title\n\n---\n", .{});
-    try std.testing.expect(separated[0].* == .text);
-    try std.testing.expect(separated[1].* == .line_break);
-    try std.testing.expect(separated[2].* == .horizontal_rule);
-
-    const siblings = try parse(arena.allocator(), "# first\nsecond\n===\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), siblings.len);
-    try std.testing.expect(siblings[0].* == .heading);
-    try std.testing.expect(siblings[1].* == .heading);
-    try std.testing.expect(siblings[1].heading.parent == null);
-}
-
-test "horizontal rules recognize supported markers" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "---\n***\n___\n", .{});
-    try std.testing.expectEqual(@as(usize, 3), nodes.len);
-    for (nodes) |node| try std.testing.expect(node.* == .horizontal_rule);
-}
-
-test "fenced code blocks preserve indentation language lines and closed state" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const closed = try parse(arena.allocator(), "  ```zig extra\nconst x = 1;\n  ```\n", .{});
-    try std.testing.expect(closed[0].* == .code_block);
-    try std.testing.expectEqual(@as(usize, 2), closed[0].code_block.initial_indentation);
-    try std.testing.expectEqualStrings("zig extra", closed[0].code_block.language);
-    try std.testing.expectEqual(@as(usize, 1), closed[0].code_block.lines.items.len);
-    try std.testing.expectEqualStrings("const x = 1;", closed[0].code_block.lines.items[0]);
-    try std.testing.expect(closed[0].code_block.closed);
-
-    const open = try parse(arena.allocator(), "```text\ncontent", .{});
-    try std.testing.expect(!open[0].code_block.closed);
-}
-
-test "fenced code blocks preserve empty lines" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "```text\n\nfirst\n\nsecond\n\n```\n", .{});
-    const lines = nodes[0].code_block.lines.items;
-    try std.testing.expectEqual(@as(usize, 5), lines.len);
-    try std.testing.expectEqualStrings("", lines[0]);
-    try std.testing.expectEqualStrings("", lines[2]);
-    try std.testing.expectEqualStrings("", lines[4]);
-}
-
-test "fenced code blocks respect opening fence length" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "````text\ncontent\n```\nstill content\n````\n", .{});
-    const block = nodes[0].code_block;
-    try std.testing.expect(block.closed);
-    try std.testing.expectEqual(@as(usize, 4), block.fence_len);
-    try std.testing.expectEqualStrings("text", block.language);
-    try std.testing.expectEqual(@as(usize, 3), block.lines.items.len);
-    try std.testing.expectEqualStrings("```", block.lines.items[1]);
+    // Inlines run over the lines of a paragraph.
+    const styled = try parse(arena.allocator(), "a **b\nc** d", .{});
+    try expectTextContentSections(styled[0].text[1].bold, "b\nc");
 }
 
 test "leading inline backticks remain text nodes" {
@@ -439,70 +1364,12 @@ test "leading inline backticks remain text nodes" {
     try expectDefaultText(unmatched[0], "``unterminated");
 }
 
-test "block quotes contain parsed nodes and preserve nesting" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "> quoted **text**\n>> nested\n", .{});
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    try std.testing.expect(nodes[0].* == .block_quote);
-    try std.testing.expectEqual(@as(usize, 2), nodes[0].block_quote.items.len);
-    const text = nodes[0].block_quote.items[0];
-    try std.testing.expect(text.* == .text);
-    try std.testing.expectEqual(@as(usize, 2), text.text.len);
-    try std.testing.expect(text.text[1] == .bold);
-    const nested = nodes[0].block_quote.items[1];
-    try std.testing.expect(nested.* == .block_quote);
-    try expectDefaultText(nested.block_quote.items[0], "nested");
-}
-
-test "unordered ordered and task lists" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const unordered = try parse(arena.allocator(), "- one\n- two\n", .{});
-    try std.testing.expect(unordered[0].* == .list);
-    try std.testing.expectEqual(@as(usize, 2), unordered[0].list.items.len);
-    try std.testing.expect(unordered[0].list.items[0].data == .unordered);
-
-    const ordered = try parse(arena.allocator(), "3. three\n4. four\n", .{});
-    try std.testing.expectEqual(@as(usize, 3), ordered[0].list.items[0].data.ordered);
-    try std.testing.expectEqual(@as(usize, 4), ordered[0].list.items[1].data.ordered);
-
-    const tasks = try parse(arena.allocator(), "- [x] done\n- [ ] pending\n", .{});
-    try std.testing.expect(tasks[0].list.items[0].data.task);
-    try std.testing.expect(!tasks[0].list.items[1].data.task);
-}
-
-test "a task is done with x or X, and other marks are text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const tasks = try parse(arena.allocator(), "- [X] done\n- [x] done\n- [ ] pending\n", .{});
-    try std.testing.expect(tasks[0].list.items[0].data.task);
-    try std.testing.expect(tasks[0].list.items[1].data.task);
-    try std.testing.expect(!tasks[0].list.items[2].data.task);
-
-    const other = try parse(arena.allocator(), "- [a] foo\n", .{});
-    try std.testing.expect(other[0].list.items[0].data == .unordered);
-    try expectTextContentSections(other[0].list.items[0].text, "[a] foo");
-}
-
-test "nested lists use two-space indentation" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "- parent\n  - child\n    - grandchild\n", .{});
-    const parent = nodes[0].list.items[0];
-    try std.testing.expectEqual(@as(usize, 1), parent.children.items.len);
-    try std.testing.expectEqual(@as(usize, 1), parent.children.items[0].children.items.len);
-}
-
 test "inline emphasis concepts support asterisk and underscore markers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const nodes = try parse(arena.allocator(), "*italic* _italic_ **bold** __bold__ ***both*** ___both___ ~~strike~~ ==mark== `code` :sparkles:\n", .{});
+    const source = "*italic* _italic_ **bold** __bold__ ***both*** ___both___ ~~strike~~ ==mark== `code` :sparkles:\n";
+    const nodes = try parse(arena.allocator(), source, .{});
     const sections = nodes[0].text;
     try expectSectionTag(sections, .italic);
     try std.testing.expectEqual(@as(usize, 2), countSectionTag(sections, .italic));
@@ -613,357 +1480,25 @@ test "oversized block markers and list numbers remain safe" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const hashes = @as([300]u8, @splat('#')) ++ " heading\n";
-    const quotes = @as([300]u8, @splat('>')) ++ " quoted\n";
+    const hashes = @as([300]u8, @splat('#')) ++ " heading\n\n";
+    const quotes = @as([300]u8, @splat('>')) ++ " quoted\n\n";
+    const bullets = comptime bullets: {
+        var markers: [600]u8 = undefined;
+        for (0..300) |i| markers[2 * i ..][0..2].* = "- ".*;
+        break :bullets markers;
+    } ++ "item\n\n";
     const number = "999999999999999999999999999999999999. item\n";
-    const nodes = try parse(arena.allocator(), hashes ++ quotes ++ number, .{});
-    try expectDefaultText(nodes[0], hashes[0 .. hashes.len - 1]);
-    try std.testing.expect(nodes[1].* == .block_quote);
-    try expectDefaultText(nodes[2], number[0 .. number.len - 1]);
-}
-
-test "tables parse headers alignments and body rows" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\| Name | Description | Count |
-        \\| :--- | :---------: | ----: |
-        \\| alpha | first | 1 |
-        \\| beta | second | 2 |
-    , .{});
-
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    try std.testing.expect(nodes[0].* == .table);
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(@as(usize, 3), columns.len);
-    try std.testing.expectEqual(.left, columns[0].alignment);
-    try std.testing.expectEqual(.center, columns[1].alignment);
-    try std.testing.expectEqual(.right, columns[2].alignment);
-    try expectDefaultSection(columns[0].header, "Name");
-    try expectDefaultSection(columns[1].header, "Description");
-    try expectDefaultSection(columns[2].header, "Count");
-    try std.testing.expectEqual(@as(usize, 2), columns[0].values.len);
-    try expectDefaultSection(columns[0].values[0], "alpha");
-    try expectDefaultSection(columns[1].values[1], "second");
-    try expectDefaultSection(columns[2].values[1], "2");
-}
-
-test "tables allow omitted outer pipes and inline formatting" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\Feature | Status
-        \\--- | ---
-        \\**bold** | `ready`
-    , .{});
-
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(@as(usize, 2), columns.len);
-    try std.testing.expect(columns[0].values[0][0] == .bold);
-    try std.testing.expect(columns[1].values[0][0] == .code);
-}
-
-test "table rows pad missing cells and ignore extra cells" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\A | B
-        \\--- | ---
-        \\| one |
-        \\two | value | ignored
-    , .{});
-
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(@as(usize, 2), columns[0].values.len);
-    try expectDefaultSection(columns[0].values[0], "one");
-    try std.testing.expectEqual(@as(usize, 0), columns[1].values[0].len);
-    try expectDefaultSection(columns[1].values[1], "value");
-}
-
-test "a delimiter cell is one hyphen or more, and without a colon has no alignment" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "| a | b | c | d |\n| - | :- | -: | :-: |\n", .{});
-    try std.testing.expect(nodes[0].* == .table);
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(.none, columns[0].alignment);
-    try std.testing.expectEqual(.left, columns[1].alignment);
-    try std.testing.expectEqual(.right, columns[2].alignment);
-    try std.testing.expectEqual(.center, columns[3].alignment);
-
-    const heading = try parse(arena.allocator(), "| a |\n---\n", .{});
-    try std.testing.expect(heading[0].* == .heading);
-}
-
-test "a non-table line ends table body parsing" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "A | B\n--- | ---\none | two\nafter table\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try std.testing.expect(nodes[0].* == .table);
-    try expectDefaultText(nodes[1], "after table");
-}
-
-test "escaped and code-span pipes do not split table cells" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\Expression | Meaning
-        \\--- | ---
-        \\left \| right | `a|b`
-    , .{});
-
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(@as(usize, 2), columns.len);
-    try expectTextContentSections(columns[0].values[0], "left \\| right");
-    try std.testing.expectEqual(@as(usize, 1), columns[1].values[0].len);
-    try std.testing.expect(columns[1].values[0][0] == .code);
-    try std.testing.expectEqualStrings("a|b", columns[1].values[0][0].code);
-}
-
-test "table pipes respect escapes and multi-backtick code spans" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\Expression | Meaning
-        \\--- | ---
-        \\``left|right`` | trailing \|
-    , .{});
-
-    const columns = nodes[0].table;
-    try std.testing.expectEqual(@as(usize, 2), columns.len);
-    try std.testing.expectEqual(@as(usize, 1), columns[0].values[0].len);
-    try std.testing.expect(columns[0].values[0][0] == .code);
-    try std.testing.expectEqualStrings("left|right", columns[0].values[0][0].code);
-    try expectTextContentSections(columns[1].values[0], "trailing \\|");
-}
-
-test "unmatched backticks do not hide table separators" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    inline for (.{ "`unterminated | value", "``unterminated | value", "text ```unterminated | value" }) |row| {
-        const nodes = try parse(arena.allocator(), "A | B\n--- | ---\n" ++ row ++ "\n", .{});
-        try std.testing.expectEqual(@as(usize, 1), nodes[0].table[0].values.len);
-        try expectDefaultSection(nodes[0].table[0].values[0], row[0 .. std.mem.indexOfScalar(u8, row, '|').? - 1]);
-        try expectDefaultSection(nodes[0].table[1].values[0], "value");
-    }
-}
-
-test "block constructs interrupt table bodies" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "A | B\n--- | ---\none | two\n# Heading | suffix\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try std.testing.expect(nodes[0].* == .table);
-    try std.testing.expect(nodes[1].* == .heading);
-    try expectDefaultSection(nodes[1].heading.text, "Heading | suffix");
-}
-
-test "blank lines terminate table body parsing" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "A | B\n--- | ---\none | two\n\nlater | text\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try std.testing.expectEqual(@as(usize, 1), nodes[0].table[0].values.len);
-    try expectTextContent(nodes[1], "later | text");
-}
-
-test "invalid table delimiters remain text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const not_hyphens = try parse(arena.allocator(), "A | B\n-:- | ---\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), not_hyphens.len);
-    try expectTextContent(not_hyphens[0], "A | B");
-    try expectTextContent(not_hyphens[1], "-:- | ---");
-
-    const wrong_count = try parse(arena.allocator(), "A | B\n--- | --- | ---\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), wrong_count.len);
-    try expectTextContent(wrong_count[0], "A | B");
-    try expectTextContent(wrong_count[1], "--- | --- | ---");
-}
-
-test "pipe text without a delimiter row is not a table" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "left | right\nordinary text\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try expectTextContent(nodes[0], "left | right");
-}
-
-test "link reference definitions on one line" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(),
-        \\[foo]: /url "title"
-        \\   [Bar baz]: <my url> 'it\'s'
-        \\[x]:/u (t)
-        \\[y]: /u
-        \\
-        \\text
-    , .{});
-    try std.testing.expectEqual(@as(usize, 5), nodes.len);
-    const foo = nodes[0].link_definition;
-    try std.testing.expectEqualStrings("foo", foo.label);
-    try std.testing.expectEqualStrings("/url", foo.url);
-    try std.testing.expectEqualStrings("title", foo.title);
-    const bar = nodes[1].link_definition;
-    try std.testing.expectEqualStrings("Bar baz", bar.label);
-    try std.testing.expectEqualStrings("my url", bar.url);
-    try std.testing.expectEqualStrings("it\\'s", bar.title);
-    try std.testing.expectEqualStrings("t", nodes[2].link_definition.title);
-    try std.testing.expectEqualStrings("", nodes[3].link_definition.title);
-    try expectDefaultText(nodes[4], "text");
-}
-
-test "what is no link reference definition stays text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    for ([_][]const u8{
-        "[foo]: /url \"title\" ok",
-        "[foo]:",
-        "[]: /url",
-        "[ ]: /url",
-        "[a[b]: /url",
-        "[foo]: <bar>(baz)",
-        "[foo] : /url",
-        "[^1]: a footnote",
-        "    [foo]: /url",
-    }) |source| {
-        const nodes = try parse(arena.allocator(), source, .{});
-        try std.testing.expect(nodes[0].* == .text);
-    }
-
-    // It can't interrupt a paragraph.
-    const nodes = try parse(arena.allocator(), "para\n[foo]: /url\n", .{});
-    try std.testing.expect(nodes[1].* == .text);
-}
-
-test "HTML blocks keep their lines until their kind ends them" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const div = try parse(arena.allocator(), "<div>\n*hello*\n\n*after*\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), div.len);
-    const block = div[0].html_block;
-    try std.testing.expectEqual(@as(u3, 6), block.kind);
-    try std.testing.expect(block.closed);
-    try std.testing.expectEqual(@as(usize, 2), block.lines.items.len);
-    try std.testing.expectEqualStrings("*hello*", block.lines.items[1]);
-    try std.testing.expect(div[1].text[0] == .italic);
-
-    // A comment ends on the line that closes it, blank lines and all.
-    const comment = try parse(arena.allocator(), "<!-- a\n\nb -->*c*\nd\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), comment.len);
-    try std.testing.expectEqual(@as(u3, 2), comment[0].html_block.kind);
-    try std.testing.expectEqual(@as(usize, 3), comment[0].html_block.lines.items.len);
-    try expectDefaultText(comment[1], "d");
-
-    const pre = try parse(arena.allocator(), "  <pre>\nx\n\n</PRE>\n", .{});
-    try std.testing.expectEqual(@as(u3, 1), pre[0].html_block.kind);
-    try std.testing.expectEqualStrings("  <pre>", pre[0].html_block.lines.items[0]);
-    try std.testing.expectEqual(@as(usize, 4), pre[0].html_block.lines.items.len);
-
-    for ([_]struct { []const u8, u3 }{
-        .{ "<?php", 3 },
-        .{ "<!DOCTYPE html>", 4 },
-        .{ "<![CDATA[", 5 },
-        .{ "</div>", 6 },
-        .{ "<a href=\"x\">", 7 },
-        .{ "<custom-tag/>", 7 },
-    }) |case| {
-        const nodes = try parse(arena.allocator(), case[0], .{});
-        try std.testing.expectEqual(case[1], nodes[0].html_block.kind);
-    }
-}
-
-test "the seventh kind of HTML block can't interrupt a paragraph, and inline tags are text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const after_text = try parse(arena.allocator(), "Foo\n<a href=\"bar\">\nbaz\n", .{});
-    try std.testing.expectEqual(@as(usize, 3), after_text.len);
-    try std.testing.expect(after_text[1].* == .text);
-
-    const div = try parse(arena.allocator(), "Foo\n<div>\nbar\n", .{});
-    try std.testing.expect(div[1].* == .html_block);
-
-    for ([_][]const u8{ "<em>html</em>", "<a href=\"x\"> text", "a <b>c</b>", "    <div>", "<>" }) |source| {
-        const nodes = try parse(arena.allocator(), source, .{});
-        try std.testing.expect(nodes[0].* == .text);
-    }
-}
-
-fn expectSource(buffer: []const u8, node: *const Node, expected: []const u8) !void {
-    const source = sourceOf(node);
-    try std.testing.expectEqualStrings(expected, buffer[source.start..source.end]);
-}
-
-test "each node knows where it starts and ends in the source" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const buffer = "\xEF\xBB\xBF# a\r\nb\r\n\r\n- d\n  - e\n\n```\nx\n```\n" ++
-        "A | B\n- | -\n1 | 2\n<div>\nc\n\n[r]: /u\ntitle\n---\n";
-    const nodes = try parse(arena.allocator(), buffer, .{});
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    try expectSource(buffer, nodes[0], "# a");
-    const children = nodes[0].heading.children.items;
-    try std.testing.expectEqual(@as(usize, 8), children.len);
-    try expectSource(buffer, children[0], "b");
-    try expectSource(buffer, children[1], "");
-    try expectSource(buffer, children[2], "- d\n  - e");
-    const first = children[2].list.items[0];
-    const e = elementSourceOf(first.children.items[0]);
-    try std.testing.expectEqualStrings("- d", buffer[elementSourceOf(first).start..elementSourceOf(first).end]);
-    try std.testing.expectEqualStrings("  - e", buffer[e.start..e.end]);
-    try expectSource(buffer, children[3], "```\nx\n```");
-    try expectSource(buffer, children[4], "A | B\n- | -\n1 | 2");
-    try expectSource(buffer, children[5], "<div>\nc");
-    try expectSource(buffer, children[6], "[r]: /u");
-    try expectSource(buffer, children[7], "title\n---");
-}
-
-test "a quote's source holds its lines, and what it holds starts after its markers" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const buffer = "> a\n>> b\n> ```\n> c\n> ```\n";
-    const nodes = try parse(arena.allocator(), buffer, .{});
-    try std.testing.expectEqual(@as(usize, 1), nodes.len);
-    try expectSource(buffer, nodes[0], buffer[0 .. buffer.len - 1]);
-    const items = nodes[0].block_quote.items;
-    try expectSource(buffer, items[0], " a");
-    try expectSource(buffer, items[1], ">> b");
-    try expectSource(buffer, items[1].block_quote.items[0], " b");
-    try expectSource(buffer, items[2], " ```\n> c\n> ```");
-
-    // Quotes nested on a quote's first line are quotes too.
-    const nested = try parse(arena.allocator(), ">> x\n", .{});
-    try std.testing.expect(nested[0].block_quote.items[0].* == .block_quote);
-}
-
-test "other unimplemented block concepts remain available as text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const nodes = try parse(arena.allocator(), "[^note]: footnote\n<em>html</em>\n", .{});
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try std.testing.expect(nodes[0].* == .text);
-    try expectTextContent(nodes[1], "<em>html</em>");
+    const nodes = try parse(arena.allocator(), hashes ++ quotes ++ bullets ++ number, .{});
+    try std.testing.expectEqual(@as(usize, 4), nodes.len);
+    try expectDefaultText(nodes[0], hashes[0 .. hashes.len - 2]);
+    // Quotes nest as deep as `max_nesting_depth`, and a marker deeper is text.
+    var depth: usize = 0;
+    var quote = nodes[1];
+    while (quote.* == .block_quote) : (depth += 1) quote = quote.block_quote.items[0];
+    try std.testing.expectEqual(@as(usize, max_nesting_depth), depth);
+    try std.testing.expect(quote.* == .text);
+    try std.testing.expect(nodes[2].* == .list);
+    try expectDefaultText(nodes[3], number[0 .. number.len - 1]);
 }
 
 /// Fails only the allocation at `fail_index`. `std.testing.FailingAllocator`
@@ -1040,326 +1575,12 @@ fn countSectionTag(sections: []Node.Section, expected: std.meta.Tag(Node.Section
     return count;
 }
 
-pub const Options = struct {
-    mode: enum(u1) {
-        /// Allow padding on contained elements
-        loose,
-        /// No padding strictly enforced in places like image urls
-        strict,
-    } = .loose,
-    /// Parse `__text__` as an `underline` node
-    underline_extension: bool = false,
-};
-
-/// Parses `buffer` into a list of nodes. Malformed markdown is kept as text,
-/// so only allocation fails. Allocations are not freed individually, so pass
-/// an arena. The result references `buffer`.
-pub fn parse(arena: std.mem.Allocator, buffer: []const u8, options: Options) error{OutOfMemory}![]*Node {
-    var ctx: Context = .{ .base = buffer.ptr };
-    var reader: std.Io.Reader = .fixed(if (std.mem.startsWith(u8, buffer, "\xEF\xBB\xBF")) buffer[3..] else buffer);
-
-    // A fixed reader holds every line in its buffer and never reads more.
-    while (reader.takeDelimiter('\n') catch unreachable) |line| {
-        try ctx.parseLine(arena, line, options);
-    }
-
-    return ctx.graph.toOwnedSlice(arena);
+test {
+    _ = Blocks;
 }
 
-/// Where a node starts and ends in the buffer `parse` read, as byte offsets into it. It runs from
-/// the start of the node's first line, or of what is left of it after the markers of the block
-/// quotes it is in, to the end of its last line, without the line's ending. A heading's children
-/// are not in its source, and a list's elements are in the list's.
-pub const Source = struct { start: usize, end: usize };
-
-/// The source of a node `parse` made; a node made otherwise has none.
-pub fn sourceOf(node: *const Node) Source {
-    const located: *const Located(Node) = @alignCast(@fieldParentPtr("value", node));
-    return located.source;
-}
-
-/// The source of a list's element `parse` made: its own line, without its children.
-pub fn elementSourceOf(element: *const Node.Element) Source {
-    const located: *const Located(Node.Element) = @alignCast(@fieldParentPtr("value", element));
-    return located.source;
-}
-
-fn Located(comptime T: type) type {
-    return struct { value: T, source: Source };
-}
-
-const Context = struct {
-    /// The start of the buffer `parse` read, which sources count from.
-    base: [*]const u8,
-    /// The source of the line being parsed.
-    line: Source = .{ .start = 0, .end = 0 },
-    graph: std.ArrayList(*Node) = .empty,
-    previous_node: ?*Node = null,
-    previous_heading: ?*Node = null,
-    previous_line: ?[]const u8 = null,
-
-    fn skipBlank(line: []const u8) usize {
-        var i: usize = 0;
-        while (i < line.len and std.ascii.isWhitespace(line[i])) : (i += 1) {}
-        return i;
-    }
-
-    fn findParentHadingNode(previous_node: ?*Node, level: u8) ?*Node {
-        var n = previous_node orelse return null;
-
-        while (n.heading.level >= level) {
-            n = n.heading.parent orelse return null;
-        }
-
-        return n;
-    }
-
-    fn appendHeadingNode(ctx: *Context, arena: std.mem.Allocator, level: u8, line: []const u8, options: Options) !void {
-        const bracket_index = std.mem.findScalarLast(u8, line, '{');
-        const has_id = bracket_index != null and line.len > 1 and line[line.len - 1] == '}';
-        const id: ?[]const u8 = if (has_id) line[bracket_index.? + 1 .. line.len - 1] else null;
-        const text = if (has_id) std.mem.trimEnd(u8, line[0..bracket_index.?], " \t") else line;
-
-        const parent_node = findParentHadingNode(ctx.previous_heading, level);
-
-        const node = try ctx.createNode(arena);
-        node.* = .{
-            .heading = .{
-                .id = id,
-                .level = level,
-                .text = try parseLineText(arena, text, options),
-                .parent = parent_node,
-                .children = .empty,
-            },
-        };
-
-        if (parent_node) |n|
-            try n.heading.children.append(arena, node)
-        else
-            try ctx.graph.append(arena, node);
-        ctx.previous_heading = node;
-        ctx.previous_node = node;
-    }
-
-    fn innerAppendBlockQuoteNode(
-        ctx: *Context,
-        arena: std.mem.Allocator,
-        block: *std.ArrayList(*Node),
-        line: []const u8,
-        options: Options,
-    ) !void {
-        var inner_ctx: Context = .{ .base = ctx.base, .graph = block.* };
-        try inner_ctx.parseLine(arena, line, options);
-        block.* = inner_ctx.graph;
-    }
-
-    fn appendBlockQuoteNode(ctx: *Context, arena: std.mem.Allocator, depth: usize, line: []const u8, options: Options) !void {
-        const bounded_depth = @min(depth, max_nesting_depth);
-        if (ctx.previous_node) |previous_node| {
-            switch (previous_node.*) {
-                .block_quote => |*block_node| {
-                    ctx.extend(previous_node);
-                    var i: usize = 1;
-                    var n = block_node;
-                    while (i < bounded_depth) : (i += 1) {
-                        if (n.items.len > 0) {
-                            const last = n.items[n.items.len - 1];
-                            if (last.* == .block_quote) {
-                                ctx.extend(last);
-                                n = &last.block_quote;
-                                continue;
-                            }
-                        }
-
-                        const nested = try ctx.createNode(arena);
-                        nested.* = .{ .block_quote = .empty };
-                        try n.append(arena, nested);
-                        n = &nested.block_quote;
-                    }
-
-                    return try ctx.innerAppendBlockQuoteNode(arena, n, line, options);
-                },
-                else => {},
-            }
-        }
-
-        const node = try ctx.createNode(arena);
-        node.* = .{ .block_quote = .empty };
-        var n = &node.block_quote;
-        // The quotes nested within it on its first line.
-        for (1..bounded_depth) |_| {
-            const nested = try ctx.createNode(arena);
-            nested.* = .{ .block_quote = .empty };
-            try n.append(arena, nested);
-            n = &nested.block_quote;
-        }
-
-        try ctx.innerAppendBlockQuoteNode(arena, n, line, options);
-        return try ctx.appendNode(arena, node);
-    }
-
-    fn innerAppendListNode(
-        ctx: *Context,
-        arena: std.mem.Allocator,
-        list: *std.ArrayList(*Node.Element),
-        element_data: Node.Element.Data,
-        line: []const u8,
-        options: Options,
-    ) !void {
-        const located = try arena.create(Located(Node.Element));
-        located.source = ctx.line;
-        const element = &located.value;
-
-        element.* = .{
-            .text = try parseLineText(arena, line[skipBlank(line)..], options),
-            .children = .empty,
-            .data = element_data,
-        };
-
-        try list.append(arena, element);
-    }
-
-    fn appendListNode(
-        ctx: *Context,
-        arena: std.mem.Allocator,
-        element_data: Node.Element.Data,
-        depth: usize,
-        line: []const u8,
-        options: Options,
-    ) !void {
-        const bounded_depth = @min(depth, max_nesting_depth);
-        if (ctx.previous_node) |previous_node| {
-            switch (previous_node.*) {
-                .list => |*list_node| {
-                    ctx.extend(previous_node);
-                    var i: usize = 0;
-                    var n = list_node;
-                    while (i < bounded_depth) : (i += 1) {
-                        if (n.items.len == 0) return try ctx.innerAppendListNode(arena, n, element_data, line, options);
-                        n = &n.getLast().children;
-                    }
-
-                    return try ctx.innerAppendListNode(arena, n, element_data, line, options);
-                },
-                else => {},
-            }
-        }
-
-        const node = try ctx.createNode(arena);
-        node.* = .{ .list = .empty };
-
-        try ctx.innerAppendListNode(arena, &node.list, element_data, line, options);
-        return try ctx.appendNode(arena, node);
-    }
-
-    /// A node whose source is the line being parsed.
-    fn createNode(ctx: *const Context, arena: std.mem.Allocator) error{OutOfMemory}!*Node {
-        const located = try arena.create(Located(Node));
-        located.source = ctx.line;
-        return &located.value;
-    }
-
-    /// Makes `node`'s source end where the line being parsed ends.
-    fn extend(ctx: *const Context, node: *Node) void {
-        const located: *Located(Node) = @alignCast(@fieldParentPtr("value", node));
-        located.source.end = ctx.line.end;
-    }
-
-    fn appendHorizontalRule(ctx: *Context, arena: std.mem.Allocator) !void {
-        const node = try ctx.createNode(arena);
-        node.* = .horizontal_rule;
-
-        try ctx.appendNode(arena, node);
-    }
-
-    fn appendCodeBlock(ctx: *Context, arena: std.mem.Allocator, skipped: usize, fence_len: usize, language: []const u8) !void {
-        const node = try ctx.createNode(arena);
-        node.* = .{
-            .code_block = .{
-                .closed = false,
-                .initial_indentation = skipped,
-                .fence_len = fence_len,
-                .language = language,
-                .lines = .empty,
-            },
-        };
-
-        try ctx.appendNode(arena, node);
-    }
-
-    fn convertPreviousTextToTable(ctx: *Context, arena: std.mem.Allocator, delimiter_line: []const u8, options: Options) !bool {
-        const previous_node = ctx.previous_node orelse return false;
-        if (previous_node.* != .text) return false;
-        const header_line = ctx.previous_line orelse return false;
-        if (!containsTablePipe(header_line)) return false;
-        // So a line of hyphens alone under a row stays a setext underline or a rule.
-        if (!containsTablePipe(delimiter_line)) return false;
-
-        const headers = try splitTableRow(arena, header_line);
-        const delimiters = try splitTableRow(arena, delimiter_line);
-        if (headers.len == 0 or delimiters.len != headers.len) return false;
-
-        const columns = try arena.alloc(Node.Column, headers.len);
-        for (columns, headers, delimiters) |*column, header, delimiter| {
-            column.* = .{
-                .alignment = parseTableAlignment(delimiter) orelse return false,
-                .header = try parseLineText(arena, header, options),
-                .values = &.{},
-            };
-        }
-
-        previous_node.* = .{ .table = columns };
-        ctx.extend(previous_node);
-        return true;
-    }
-
-    fn appendTableRow(arena: std.mem.Allocator, columns: []Node.Column, line: []const u8, options: Options) !void {
-        const cells = try splitTableRow(arena, line);
-        for (columns, 0..) |*column, index| {
-            const value = if (index < cells.len) try parseLineText(arena, cells[index], options) else try arena.alloc(Node.Section, 0);
-            const capacity = if (column.values.len == 0) 0 else std.math.ceilPowerOfTwo(usize, column.values.len) catch unreachable;
-            if (column.values.len == capacity) {
-                const new_capacity = @max(capacity * 2, 1);
-                const values = try arena.alloc([]Node.Section, new_capacity);
-                @memcpy(values[0..column.values.len], column.values);
-                column.values = values[0..column.values.len];
-            }
-            const new_capacity = if (column.values.len == 0) 1 else std.math.ceilPowerOfTwo(usize, column.values.len + 1) catch unreachable;
-            const values = column.values.ptr[0..new_capacity];
-            values[column.values.len] = value;
-            column.values = values[0 .. column.values.len + 1];
-        }
-    }
-
-    fn containsTablePipe(line: []const u8) bool {
-        var escaped = false;
-        var index: usize = 0;
-        while (index < line.len) {
-            const byte = line[index];
-            if (escaped) {
-                escaped = false;
-                index += 1;
-                continue;
-            }
-            if (byte == '\\') {
-                escaped = true;
-                index += 1;
-            } else if (byte == '`') {
-                const run = backtickRunLength(line, index);
-                if (findClosingBackticks(line, index + run, run)) |closing| {
-                    index = closing + run;
-                } else {
-                    index += run;
-                }
-            } else if (byte == '|') {
-                return true;
-            } else {
-                index += 1;
-            }
-        }
-        return false;
-    }
-
+/// The inlines of a paragraph, a heading or a table's cell.
+const Inlines = struct {
     fn backtickRunLength(line: []const u8, start: usize) usize {
         var end = start + 1;
         while (end < line.len and line[end] == '`') : (end += 1) {}
@@ -1378,185 +1599,6 @@ const Context = struct {
             index += run;
         }
         return null;
-    }
-
-    fn isTablePipeAt(line: []const u8, target: usize) bool {
-        var escaped = false;
-        var index: usize = 0;
-        while (index <= target) {
-            const byte = line[index];
-            if (escaped) {
-                escaped = false;
-                index += 1;
-            } else if (byte == '\\') {
-                escaped = true;
-                index += 1;
-            } else if (byte == '`') {
-                const run = backtickRunLength(line, index);
-                if (findClosingBackticks(line, index + run, run)) |closing| {
-                    if (target > index and target < closing + run) return false;
-                    index = closing + run;
-                } else index += run;
-            } else {
-                if (index == target) return byte == '|';
-                index += 1;
-            }
-        }
-        return false;
-    }
-
-    fn splitTableRow(arena: std.mem.Allocator, line: []const u8) ![][]const u8 {
-        var cells: std.ArrayList([]const u8) = .empty;
-        const trimmed = std.mem.trim(u8, line, " \t");
-        const start: usize = @intFromBool(trimmed.len > 0 and trimmed[0] == '|');
-        const end = trimmed.len - @intFromBool(trimmed.len > start and isTablePipeAt(trimmed, trimmed.len - 1));
-
-        var cell_start = start;
-        var escaped = false;
-        var index = start;
-        while (index < end) {
-            const byte = trimmed[index];
-            if (escaped) {
-                escaped = false;
-                index += 1;
-                continue;
-            }
-            if (byte == '\\') {
-                escaped = true;
-                index += 1;
-            } else if (byte == '`') {
-                const run = backtickRunLength(trimmed, index);
-                if (findClosingBackticks(trimmed, index + run, run)) |closing| {
-                    index = closing + run;
-                } else index += run;
-            } else if (byte == '|') {
-                try cells.append(arena, std.mem.trim(u8, trimmed[cell_start..index], " \t"));
-                cell_start = index + 1;
-                index += 1;
-            } else {
-                index += 1;
-            }
-        }
-        try cells.append(arena, std.mem.trim(u8, trimmed[cell_start..end], " \t"));
-        return cells.toOwnedSlice(arena);
-    }
-
-    /// A delimiter cell of GitHub's tables: one hyphen or more, with an optional colon on
-    /// either side.
-    fn parseTableAlignment(cell: []const u8) ?Node.Column.Alignment {
-        if (cell.len == 0) return null;
-        const left = cell[0] == ':';
-        const right = cell.len > 1 and cell[cell.len - 1] == ':';
-        const dashes = cell[@intFromBool(left) .. cell.len - @intFromBool(right)];
-        if (dashes.len == 0 or !std.mem.allEqual(u8, dashes, '-')) return null;
-        if (left and right) return .center;
-        if (right) return .right;
-        if (left) return .left;
-        return .none;
-    }
-
-    fn startsBlock(line: []const u8) bool {
-        if (line.len == 0) return false;
-        switch (line[0]) {
-            '#' => {
-                var count: usize = 0;
-                while (count < line.len and line[count] == '#') : (count += 1) {}
-                return count <= 6 and count < line.len and line[count] == ' ';
-            },
-            '>' => return true,
-            '`' => return std.mem.startsWith(u8, line, "```"),
-            '-', '*', '_' => |marker| {
-                return (line.len > 1 and line[1] == ' ') or std.mem.allEqual(u8, line, marker);
-            },
-            '0'...'9' => {
-                var index: usize = 1;
-                while (index < line.len and std.ascii.isDigit(line[index])) : (index += 1) {}
-                return index + 1 < line.len and line[index] == '.' and line[index + 1] == ' ';
-            },
-            else => return false,
-        }
-    }
-
-    const LinkDefinition = @FieldType(Node, "link_definition");
-
-    /// A link reference definition that `line` is whole, as CommonMark's has it on one line: a
-    /// label of up to 999 characters with no bracket unescaped and not all blank, a colon, a
-    /// destination in angle brackets or without spaces and with balanced parentheses, and maybe a
-    /// title in double or single quotes or parentheses after a space. A label starting with `^`
-    /// is a footnote's, and no link's.
-    fn parseLinkDefinition(line: []const u8) ?LinkDefinition {
-        if (line.len < 4 or line[0] != '[' or line[1] == '^') return null;
-        var at: usize = 1;
-        while (at < line.len and line[at] != ']') : (at += 1) {
-            if (line[at] == '[') return null;
-            if (line[at] == '\\') at += 1;
-        }
-        if (at >= line.len or at > 1000) return null;
-        const label = line[1..at];
-        if (std.mem.trim(u8, label, " \t").len == 0) return null;
-        at += 1;
-        if (at >= line.len or line[at] != ':') return null;
-        at += 1;
-        while (at < line.len and (line[at] == ' ' or line[at] == '\t')) at += 1;
-        if (at >= line.len) return null;
-
-        var url: []const u8 = undefined;
-        if (line[at] == '<') {
-            const start = at + 1;
-            at = start;
-            while (at < line.len and line[at] != '>') : (at += 1) {
-                if (line[at] == '<') return null;
-                if (line[at] == '\\') at += 1;
-            }
-            if (at >= line.len) return null;
-            url = line[start..at];
-            at += 1;
-        } else {
-            const start = at;
-            var depth: usize = 0;
-            while (at < line.len and line[at] > ' ' and line[at] != 0x7f) : (at += 1) {
-                switch (line[at]) {
-                    '\\' => at += 1,
-                    '(' => depth += 1,
-                    ')' => {
-                        if (depth == 0) return null;
-                        depth -= 1;
-                    },
-                    else => {},
-                }
-            }
-            if (depth != 0) return null;
-            url = line[start..@min(at, line.len)];
-            if (url.len == 0) return null;
-        }
-
-        const spaced = at < line.len and (line[at] == ' ' or line[at] == '\t');
-        while (at < line.len and (line[at] == ' ' or line[at] == '\t')) at += 1;
-        if (at >= line.len) return .{ .label = label, .url = url, .title = "" };
-        if (!spaced) return null;
-        const close: u8 = switch (line[at]) {
-            '"' => '"',
-            '\'' => '\'',
-            '(' => ')',
-            else => return null,
-        };
-        const start = at + 1;
-        at = start;
-        while (at < line.len and line[at] != close) : (at += 1) {
-            if (close == ')' and line[at] == '(') return null;
-            if (line[at] == '\\') at += 1;
-        }
-        if (at >= line.len) return null;
-        const title = line[start..at];
-        if (std.mem.trim(u8, line[at + 1 ..], " \t").len != 0) return null;
-        return .{ .label = label, .url = url, .title = title };
-    }
-
-    fn appendTextNode(ctx: *Context, arena: std.mem.Allocator, line: []const u8, options: Options) !void {
-        const node = try ctx.createNode(arena);
-        node.* = .{ .text = try parseLineText(arena, line, options) };
-
-        try ctx.appendNode(arena, node);
     }
 
     /// An emoji shortcode's name, like `smile` or `+1`: no spaces or
@@ -1611,7 +1653,12 @@ const Context = struct {
 
     const ParseLinkSectionError = error{ InvalidMarkdownFile, OutOfMemory } || std.Io.Reader.Error;
 
-    fn parseLinkSection(arena: std.mem.Allocator, reader: *Reader, as: enum(u1) { image, link }, options: Options) ParseLinkSectionError!Node.Section {
+    fn parseLinkSection(
+        arena: std.mem.Allocator,
+        reader: *Reader,
+        as: enum(u1) { image, link },
+        options: Options,
+    ) ParseLinkSectionError!Node.Section {
         const alt_text = try reader.takeBalanced('[', ']');
         if (try reader.io_reader.takeByte() != '(') return error.InvalidMarkdownFile;
         const contents = try reader.takeBalanced('(', ')');
@@ -1890,7 +1937,10 @@ const Context = struct {
                 const nested = try parseLineText(arena, line[content_start..end], options);
                 try arr.append(arena, switch (delimiter_len) {
                     1 => .{ .italic = nested },
-                    2 => if (options.underline_extension and c == '_') .{ .underline = nested } else .{ .bold = nested },
+                    2 => if (options.underline_extension and c == '_')
+                        .{ .underline = nested }
+                    else
+                        .{ .bold = nested },
                     else => .{ .bold_italic = nested },
                 });
 
@@ -1907,351 +1957,5 @@ const Context = struct {
         }
 
         return arr.toOwnedSlice(arena);
-    }
-
-    fn appendNode(ctx: *Context, arena: std.mem.Allocator, node: *Node) !void {
-        defer {
-            if (node.* == .heading) ctx.previous_heading = node;
-            ctx.previous_node = node;
-        }
-
-        if (ctx.previous_heading) |prev_node| {
-            if (node.* == .heading) return;
-            try prev_node.heading.children.append(arena, node);
-        } else {
-            try ctx.graph.append(arena, node);
-        }
-    }
-
-    // TODO: This should use a Reader instead
-    fn parseLine(ctx: *Context, arena: std.mem.Allocator, raw_line: []const u8, options: Options) std.mem.Allocator.Error!void {
-        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
-        const start = line.ptr - ctx.base;
-        ctx.line = .{ .start = start, .end = start + line.len };
-        if (ctx.openCodeBlock()) |node| {
-            ctx.extend(node);
-            const block = &node.code_block;
-            const trimmed = std.mem.trimEnd(u8, line[Context.skipBlank(line)..], " \t");
-            if (trimmed.len >= block.fence_len and std.mem.allEqual(u8, trimmed, '`')) {
-                block.closed = true;
-            } else {
-                try block.lines.append(arena, line);
-            }
-            return;
-        }
-
-        const skipped = skipBlank(line);
-        if (ctx.openHtmlBlock()) |node| {
-            const block = &node.html_block;
-            if (block.kind >= 6 and skipped == line.len) {
-                block.closed = true;
-            } else {
-                ctx.extend(node);
-                try block.lines.append(arena, line);
-                if (htmlBlockEnds(block.kind, line)) block.closed = true;
-                return;
-            }
-        }
-        if (skipped == line.len) return ctx.handleBlankLine(arena);
-        defer ctx.previous_line = line;
-        const skipped_line = line[skipped..];
-
-        if (ctx.previous_node) |previous_node| {
-            if (previous_node.* == .table and !startsBlock(skipped_line) and containsTablePipe(skipped_line)) {
-                ctx.extend(previous_node);
-                return appendTableRow(arena, previous_node.table, skipped_line, options);
-            }
-        }
-
-        if (try ctx.convertPreviousTextToTable(arena, skipped_line, options)) return;
-
-        // A definition, and the seventh kind of HTML block, can't interrupt a paragraph.
-        const in_paragraph = ctx.previous_line != null and ctx.previous_node != null and ctx.previous_node.?.* == .text;
-        if (skipped < 4) if (htmlBlockStart(skipped_line, in_paragraph)) |kind| {
-            const node = try ctx.createNode(arena);
-            node.* = .{ .html_block = .{ .kind = kind, .lines = .empty, .closed = htmlBlockEnds(kind, skipped_line) } };
-            try node.html_block.lines.append(arena, line);
-            return ctx.appendNode(arena, node);
-        };
-        if (skipped < 4 and !in_paragraph) if (parseLinkDefinition(skipped_line)) |definition| {
-            const node = try ctx.createNode(arena);
-            node.* = .{ .link_definition = definition };
-            return ctx.appendNode(arena, node);
-        };
-
-        switch (line[skipped]) {
-            '#' => {
-                var pos: usize = 1;
-                var level: usize = 1;
-                while (pos < skipped_line.len and skipped_line[pos] == '#') : (pos += 1) {
-                    level += 1;
-                }
-
-                if (level > 6 or pos >= skipped_line.len or skipped_line[pos] != ' ') return ctx.appendTextNode(arena, skipped_line, options);
-                pos += 1;
-
-                return ctx.appendHeadingNode(arena, @intCast(level), skipped_line[pos..], options);
-            },
-            '=' => {
-                if (skipped_line.len > 1 and std.mem.allEqual(u8, skipped_line[1..], '=')) {
-                    if (ctx.previous_line == null) return ctx.appendTextNode(arena, skipped_line, options);
-                    if (ctx.previous_node) |prev_node| switch (prev_node.*) {
-                        .text => return ctx.convertTextToSetextHeading(arena, prev_node, 1),
-                        else => return ctx.appendTextNode(arena, skipped_line, options),
-                    };
-                } else return ctx.appendTextNode(arena, skipped_line, options);
-            },
-            '-' => {
-                if (skipped_line.len > 1 and skipped_line[1] == ' ') {
-                    // GitHub's task list items: `[ ]`, `[x]` or `[X]`, then a space.
-                    const is_task = skipped_line.len >= 6 and skipped_line[2] == '[' and skipped_line[4] == ']' and
-                        skipped_line[5] == ' ' and std.mem.findScalar(u8, " xX", skipped_line[3]) != null;
-
-                    return try ctx.appendListNode(
-                        arena,
-                        if (is_task) .{ .task = skipped_line[3] != ' ' } else .unordered,
-                        skipped / 2,
-                        if (is_task) skipped_line[6..] else skipped_line[2..],
-                        options,
-                    );
-                } else if (skipped_line.len > 1 and std.mem.allEqual(u8, skipped_line[1..], '-')) {
-                    if (ctx.previous_line == null) return ctx.appendHorizontalRule(arena);
-                    if (ctx.previous_node) |prev_node| switch (prev_node.*) {
-                        .text => return ctx.convertTextToSetextHeading(arena, prev_node, 2),
-                        else => return ctx.appendHorizontalRule(arena),
-                    } else {
-                        return ctx.appendHorizontalRule(arena);
-                    }
-                } else return ctx.appendTextNode(arena, skipped_line, options);
-            },
-            '*', '_' => |c| {
-                if (std.mem.allEqual(u8, skipped_line, c)) {
-                    return ctx.appendHorizontalRule(arena);
-                }
-                return ctx.appendTextNode(arena, skipped_line, options);
-            },
-            '`' => {
-                if (std.mem.startsWith(u8, skipped_line, "```")) {
-                    const fence_len = backtickRunLength(skipped_line, 0);
-                    return ctx.appendCodeBlock(arena, skipped, fence_len, skipped_line[fence_len..]);
-                }
-                return ctx.appendTextNode(arena, skipped_line, options);
-            },
-            '>' => {
-                var depth: usize = 1;
-                while (depth < skipped_line.len and skipped_line[depth] == '>') {
-                    depth += 1;
-                }
-                return ctx.appendBlockQuoteNode(arena, depth, skipped_line[depth..], options);
-            },
-            // '|' => {},
-            // '[' => {},
-            '0'...'9' => {
-                const num_len = blk: {
-                    var i: usize = 1;
-                    while (i < skipped_line.len and std.ascii.isDigit(skipped_line[i])) : (i += 1) {}
-                    break :blk i;
-                };
-
-                if (num_len + 1 < skipped_line.len and skipped_line[num_len] == '.' and skipped_line[num_len + 1] == ' ') {
-                    const number = std.fmt.parseInt(usize, skipped_line[0..num_len], 10) catch
-                        return ctx.appendTextNode(arena, skipped_line, options);
-                    return try ctx.appendListNode(
-                        arena,
-                        .{ .ordered = number },
-                        skipped / 2,
-                        skipped_line[num_len + 1 ..],
-                        options,
-                    );
-                } else {
-                    return ctx.appendTextNode(arena, skipped_line, options);
-                }
-            },
-            else => {
-                return ctx.appendTextNode(arena, skipped_line, options);
-            },
-        }
-    }
-
-    fn openHtmlBlock(ctx: *Context) ?*Node {
-        if (ctx.previous_node) |node| if (node.* == .html_block and !node.html_block.closed) return node;
-        if (ctx.graph.items.len > 0) {
-            const node = ctx.graph.items[ctx.graph.items.len - 1];
-            if (node.* == .html_block and !node.html_block.closed) return node;
-        }
-        return null;
-    }
-
-    const html_raw_tags = [_][]const u8{ "pre", "script", "style", "textarea" };
-
-    const html_block_tags = [_][]const u8{
-        "address",  "article",  "aside",    "base",       "basefont", "blockquote", "body",   "caption",
-        "center",   "col",      "colgroup", "dd",         "details",  "dialog",     "dir",    "div",
-        "dl",       "dt",       "fieldset", "figcaption", "figure",   "footer",     "form",   "frame",
-        "frameset", "h1",       "h2",       "h3",         "h4",       "h5",         "h6",     "head",
-        "header",   "hr",       "html",     "iframe",     "legend",   "li",         "link",   "main",
-        "menu",     "menuitem", "nav",      "noframes",   "ol",       "optgroup",   "option", "p",
-        "param",    "search",   "section",  "summary",    "table",    "tbody",      "td",     "tfoot",
-        "th",       "thead",    "title",    "tr",         "track",    "ul",
-    };
-
-    /// The kind of HTML block, 1 to 7, that `text`, from its first character not a space,
-    /// starts, as CommonMark 0.31.2 defines them; the seventh can't interrupt a paragraph.
-    fn htmlBlockStart(text: []const u8, in_paragraph: bool) ?u3 {
-        if (text.len < 2 or text[0] != '<') return null;
-        const after = text[1..];
-        for (html_raw_tags) |tag| {
-            if (std.ascii.startsWithIgnoreCase(after, tag) and endsTagName(after[tag.len..])) return 1;
-        }
-        if (std.mem.startsWith(u8, after, "!--")) return 2;
-        if (after[0] == '?') return 3;
-        if (after[0] == '!' and after.len > 1 and std.ascii.isAlphabetic(after[1])) return 4;
-        if (std.mem.startsWith(u8, after, "![CDATA[")) return 5;
-        const name = if (after[0] == '/') after[1..] else after;
-        for (html_block_tags) |tag| {
-            if (!std.ascii.startsWithIgnoreCase(name, tag)) continue;
-            const tail = name[tag.len..];
-            if (endsTagName(tail) or std.mem.startsWith(u8, tail, "/>")) return 6;
-        }
-        if (!in_paragraph) {
-            if (completeHtmlTag(text)) |end| {
-                if (std.mem.trim(u8, text[end..], " \t").len == 0) return 7;
-            }
-        }
-        return null;
-    }
-
-    fn endsTagName(tail: []const u8) bool {
-        return tail.len == 0 or tail[0] == ' ' or tail[0] == '\t' or tail[0] == '>';
-    }
-
-    /// Whether `line` ends an HTML block of `kind`; the sixth and seventh end before a blank line.
-    fn htmlBlockEnds(kind: u3, line: []const u8) bool {
-        return switch (kind) {
-            1 => closesRawTag(line),
-            2 => std.mem.find(u8, line, "-->") != null,
-            3 => std.mem.find(u8, line, "?>") != null,
-            4 => std.mem.findScalar(u8, line, '>') != null,
-            5 => std.mem.find(u8, line, "]]>") != null,
-            else => false,
-        };
-    }
-
-    /// Whether `text` holds `</pre>`, `</script>`, `</style>` or `</textarea>`, in any case.
-    fn closesRawTag(text: []const u8) bool {
-        var at: usize = 0;
-        while (std.mem.find(u8, text[at..], "</")) |found| {
-            const tail = text[at + found + 2 ..];
-            for (html_raw_tags) |tag| {
-                const named = std.ascii.startsWithIgnoreCase(tail, tag);
-                if (named and tail.len > tag.len and tail[tag.len] == '>') return true;
-            }
-            at += found + 2;
-        }
-        return false;
-    }
-
-    /// Where a complete open or closing tag that starts `text` ends, as CommonMark's raw HTML has it.
-    fn completeHtmlTag(text: []const u8) ?usize {
-        if (text.len < 3 or text[0] != '<') return null;
-        var at: usize = 1;
-        const closing = text[at] == '/';
-        if (closing) at += 1;
-        if (at >= text.len or !std.ascii.isAlphabetic(text[at])) return null;
-        while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or text[at] == '-')) at += 1;
-        if (closing) {
-            while (at < text.len and isHtmlSpace(text[at])) at += 1;
-            return if (at < text.len and text[at] == '>') at + 1 else null;
-        }
-        while (true) {
-            const before = at;
-            while (at < text.len and isHtmlSpace(text[at])) at += 1;
-            if (at >= text.len) return null;
-            if (text[at] == '>') return at + 1;
-            if (text[at] == '/') return if (at + 1 < text.len and text[at + 1] == '>') at + 2 else null;
-            if (at == before) return null;
-            // An attribute: its name, and maybe a value.
-            if (!(std.ascii.isAlphabetic(text[at]) or text[at] == '_' or text[at] == ':')) return null;
-            while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or
-                std.mem.findScalar(u8, "_.:-", text[at]) != null)) at += 1;
-            var look = at;
-            while (look < text.len and isHtmlSpace(text[look])) look += 1;
-            if (look >= text.len or text[look] != '=') continue;
-            at = look + 1;
-            while (at < text.len and isHtmlSpace(text[at])) at += 1;
-            if (at >= text.len) return null;
-            if (text[at] == '"' or text[at] == '\'') {
-                const end = std.mem.findScalar(u8, text[at + 1 ..], text[at]) orelse return null;
-                at += end + 2;
-            } else {
-                const value_start = at;
-                while (at < text.len and std.mem.findScalar(u8, " \t\n\"'=<>`", text[at]) == null) at += 1;
-                if (at == value_start) return null;
-            }
-        }
-    }
-
-    fn isHtmlSpace(c: u8) bool {
-        return c == ' ' or c == '\t' or c == '\n';
-    }
-
-    fn openCodeBlock(ctx: *Context) ?*Node {
-        if (ctx.previous_node) |node| if (node.* == .code_block and !node.code_block.closed) return node;
-        if (ctx.graph.items.len > 0) {
-            const node = ctx.graph.items[ctx.graph.items.len - 1];
-            if (node.* == .code_block and !node.code_block.closed) return node;
-        }
-        return null;
-    }
-
-    fn handleBlankLine(ctx: *Context, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
-        ctx.previous_line = null;
-        if (ctx.previous_node) |node| {
-            if (node.* == .table) ctx.previous_node = null;
-        }
-        // A blank line after a paragraph separates it from what follows,
-        // under a heading or not.
-        const node = ctx.previous_node orelse return;
-        if (node.* != .text) return;
-        const new_node = try ctx.createNode(arena);
-        new_node.* = .line_break;
-        ctx.previous_node = new_node;
-        if (ctx.previous_heading) |heading| {
-            try heading.heading.children.append(arena, new_node);
-        } else {
-            try ctx.graph.append(arena, new_node);
-        }
-    }
-
-    fn convertTextToSetextHeading(ctx: *Context, arena: std.mem.Allocator, node: *Node, level: u8) std.mem.Allocator.Error!void {
-        const text = node.text;
-        const old_parent = ctx.previous_heading;
-        const new_parent = findParentHadingNode(old_parent, level);
-        if (old_parent != new_parent) {
-            if (old_parent) |parent| {
-                std.debug.assert(parent.heading.children.items.len > 0);
-                std.debug.assert(parent.heading.children.items[parent.heading.children.items.len - 1] == node);
-                _ = parent.heading.children.pop().?;
-            } else {
-                std.debug.assert(ctx.graph.items.len > 0);
-                std.debug.assert(ctx.graph.items[ctx.graph.items.len - 1] == node);
-                _ = ctx.graph.pop().?;
-            }
-            if (new_parent) |parent| {
-                try parent.heading.children.append(arena, node);
-            } else {
-                try ctx.graph.append(arena, node);
-            }
-        }
-        node.* = .{ .heading = .{
-            .id = null,
-            .level = level,
-            .text = text,
-            .parent = new_parent,
-            .children = .empty,
-        } };
-        ctx.extend(node);
-        ctx.previous_heading = node;
-        ctx.previous_node = node;
     }
 };

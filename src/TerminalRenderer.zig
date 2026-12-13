@@ -85,6 +85,10 @@ const ImageRef = struct {
 const Builder = struct {
     allocator: std.mem.Allocator,
     blocks: std.ArrayList(Block) = .empty,
+    /// The columns the list elements the blocks are in indent them by.
+    indent: usize = 0,
+    /// Whether the blocks are in an element of a tight list, whose paragraphs have no gap.
+    tight: bool = false,
 
     fn render(self: *Builder, nodes: []const *markdown.Node, quote_depth: usize) !void {
         for (nodes) |node| switch (node.*) {
@@ -108,10 +112,10 @@ const Builder = struct {
                     try self.addBlock(&spans, .{ .prefix = bars, .continuation = bars, .gap_before = 1, .kind = .{ .image = image.path } });
                     continue;
                 }
+                const gap = self.paragraphGap();
                 try self.appendSections(&spans, sections, .{}, null);
-                try self.addBlock(&spans, .{ .prefix = bars, .continuation = bars });
+                try self.addBlock(&spans, .{ .prefix = bars, .continuation = bars, .gap_before = gap });
             },
-            .line_break => try self.addTextBlock(quote_depth, "", .{}),
             .horizontal_rule => {
                 const bars = try self.quoteBars(quote_depth, "");
                 try self.blocks.append(self.allocator, .{ .prefix = bars, .continuation = bars, .gap_before = 1, .kind = .rule });
@@ -133,7 +137,7 @@ const Builder = struct {
                     try self.addBlock(&spans, .{ .prefix = line_prefix, .continuation = line_prefix, .kind = .code });
                 }
             },
-            .list => |list| try self.renderList(list.items, 0, quote_depth),
+            .list => |list| try self.renderList(list, quote_depth),
             .block_quote => |nodes_in_quote| try self.render(nodes_in_quote.items, quote_depth + 1),
             .table => |columns| try self.renderTable(columns, quote_depth),
             .footnote => |sections| {
@@ -151,27 +155,47 @@ const Builder = struct {
         };
     }
 
-    fn renderList(self: *Builder, elements: []const *markdown.Node.Element, depth: usize, quote_depth: usize) !void {
-        for (elements) |element| {
-            const marker = switch (element.data) {
-                .ordered => |number| try std.fmt.allocPrint(self.allocator, "{d}. ", .{number}),
-                .unordered => "• ",
-                .task => |done| if (done) "[x] " else "[ ] ",
+    /// The space before a paragraph: none at the start, nor in a tight list.
+    fn paragraphGap(self: *const Builder) u8 {
+        return @intFromBool(!self.tight and self.blocks.items.len > 0);
+    }
+
+    /// Each element's marker, with its first paragraph beside it and its other blocks under that,
+    /// indented as far as the marker is wide.
+    fn renderList(self: *Builder, list: markdown.Node.List, quote_depth: usize) error{OutOfMemory}!void {
+        const tight = self.tight;
+        const indent = self.indent;
+        defer {
+            self.tight = tight;
+            self.indent = indent;
+        }
+        for (list.elements.items, 0..) |element, index| {
+            const marker = if (element.task) |done|
+                (if (done) "[x] " else "[ ] ")
+            else switch (list.marker) {
+                .ordered => |ordered| try std.fmt.allocPrint(self.allocator, "{d}. ", .{ordered.start +| index}),
+                .bullet => "• ",
             };
-            const indent = try self.allocator.alloc(u8, depth * 2 + stringWidth(marker));
-            @memset(indent, ' ');
-
+            const gap = if (index == 0) self.paragraphGap() else @intFromBool(!list.tight);
+            self.indent = indent;
             var prefix: std.ArrayList(Span) = .empty;
-            try prefix.appendSlice(self.allocator, try self.quoteBars(quote_depth, indent[0 .. depth * 2]));
+            try prefix.appendSlice(self.allocator, try self.quoteBars(quote_depth, ""));
             try prefix.append(self.allocator, .{ .text = marker, .style = .{ .bold = true, .fg = .{ .index = 6 } } });
+            self.indent = indent + stringWidth(marker);
+            self.tight = list.tight;
 
+            var rest = element.children.items;
             var spans: std.ArrayList(Span) = .empty;
-            try self.appendSections(&spans, element.text, .{}, null);
+            if (rest.len > 0 and rest[0].* == .text) {
+                try self.appendSections(&spans, rest[0].text, .{}, null);
+                rest = rest[1..];
+            }
             try self.addBlock(&spans, .{
                 .prefix = try prefix.toOwnedSlice(self.allocator),
-                .continuation = try self.quoteBars(quote_depth, indent),
+                .continuation = try self.quoteBars(quote_depth, ""),
+                .gap_before = gap,
             });
-            try self.renderList(element.children.items, depth + 1, quote_depth);
+            try self.render(rest, quote_depth);
         }
     }
 
@@ -209,11 +233,19 @@ const Builder = struct {
         return spans.toOwnedSlice(self.allocator);
     }
 
-    /// Returns one quote bar per level of `quote_depth`, followed by `suffix`.
+    /// Returns one quote bar per level of `quote_depth`, followed by the indent of the list
+    /// elements the blocks are in and by `suffix`.
     fn quoteBars(self: *Builder, quote_depth: usize, suffix: []const u8) ![]Span {
-        const spans = try self.allocator.alloc(Span, quote_depth + @intFromBool(suffix.len > 0));
+        const indented = self.indent > 0;
+        const count = quote_depth + @intFromBool(indented) + @intFromBool(suffix.len > 0);
+        const spans = try self.allocator.alloc(Span, count);
         @memset(spans[0..quote_depth], .{ .text = "│ ", .style = .{ .fg = .{ .index = 6 } } });
-        if (suffix.len > 0) spans[quote_depth] = .{ .text = suffix };
+        if (indented) {
+            const spaces = try self.allocator.alloc(u8, self.indent);
+            @memset(spaces, ' ');
+            spans[quote_depth] = .{ .text = spaces };
+        }
+        if (suffix.len > 0) spans[spans.len - 1] = .{ .text = suffix };
         return spans;
     }
 
@@ -225,7 +257,16 @@ const Builder = struct {
         link: ?[]const u8,
     ) !void {
         for (sections) |section| switch (section) {
-            .default => |text| try spans.append(self.allocator, .{ .text = text, .style = base_style, .link = link }),
+            // The line feeds of a paragraph's text wrap as spaces do.
+            .default => |text| {
+                var lines = std.mem.splitScalar(u8, text, '\n');
+                var first = true;
+                while (lines.next()) |line| : (first = false) {
+                    const span: Span = .{ .text = line, .style = base_style, .link = link };
+                    if (!first) try spans.append(self.allocator, .{ .text = " ", .style = base_style, .link = link });
+                    if (line.len > 0) try spans.append(self.allocator, span);
+                }
+            },
             .code => |text| {
                 var style = base_style;
                 style.fg = .{ .index = 2 };
@@ -1543,6 +1584,18 @@ test "plain rendering wraps paragraphs and lists" {
         \\
         \\• one
         \\[x] done
+        \\
+    );
+}
+
+test "plain rendering indents what a list's element holds, with gaps in a loose list" {
+    try expectRender("- a\n  b\n\n  c\n- d\n", .{ .width = 20, .color = false }, "• a b\n\n  c\n\n• d\n");
+    try expectRender("1. a\n   - b\n\n     ```\n     c\n     ```\n", .{ .width = 20, .color = false },
+        \\1. a
+        \\   • b
+        \\
+        \\       code
+        \\         c
         \\
     );
 }
