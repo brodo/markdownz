@@ -805,10 +805,14 @@ fn linkLabel(s: []const u8, at: usize) ?struct { text: []const u8, end: usize } 
     return .{ .text = text, .end = i + 1 };
 }
 
+/// An autolink `autolinkEnd` read: where it ends, past its `>`, and whether it is an email
+/// address, which links to `mailto:` before it.
 pub const Autolink = struct { end: usize, email: bool };
 
-/// An autolink `<scheme:…>` or `<address@host>` that starts at `i`.
-fn autolinkEnd(s: []const u8, i: usize) ?Autolink {
+/// The autolink that starts at `i` in `s`, as CommonMark reads one: `<scheme:…>`, a URI, or
+/// `<address@host>`, an email address. Null where none starts there.
+pub fn autolinkEnd(s: []const u8, i: usize) ?Autolink {
+    if (i >= s.len or s[i] != '<') return null;
     const close = std.mem.findScalar(u8, s[i..], '>') orelse return null;
     const inner = s[i + 1 .. i + close];
     const end = i + close + 1;

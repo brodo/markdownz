@@ -2,9 +2,16 @@
 
 const std = @import("std");
 const Blocks = @import("Blocks.zig");
-const Characters = @import("Characters.zig");
 const Inlines = @import("Inlines.zig");
 const max_nesting_depth = 128;
+
+/// What CommonMark reads characters by: the classes of characters a delimiter run of emphasis is
+/// read by, the references to characters and backslash escapes it decodes, and the matching of
+/// link labels.
+pub const Characters = @import("Characters.zig");
+
+pub const Autolink = Inlines.Autolink;
+pub const autolinkEnd = Inlines.autolinkEnd;
 
 pub const Node = union(enum) {
     /// An ATX or setext heading. It holds the blocks after it up to the next heading of its level
@@ -221,6 +228,106 @@ fn Located(comptime T: type) type {
     return struct { value: T, source: Source };
 }
 
+/// What a text `parseInlines` reads is the content of, which says what of it is left out.
+pub const Content = enum {
+    /// A paragraph's or a heading's, its lines parted by line feeds: the spaces and tabs that
+    /// start each line are left out, and the whitespace at the text's start and end.
+    paragraph,
+    /// A table's cell's, one line: the spaces and tabs around it are left out, and each `\|` in
+    /// it is a pipe.
+    cell,
+};
+
+/// A link reference definition, its destination and its title decoded.
+pub const Definition = Inlines.Definition;
+
+/// The link reference definitions inlines are read against, by their labels as
+/// `Characters.normalizeLabel` makes them.
+pub const Definitions = Inlines.Definitions;
+
+/// Parses `text` alone into sections, as `parse` reads the inlines of a block whose content it is,
+/// of the kind `content` says, with `options` and against the link reference `definitions`.
+/// `sourcesOf` gives where each section is in `text`. Allocations are not freed individually, so
+/// pass an arena.
+pub fn parseInlines(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    content: Content,
+    options: Options,
+    definitions: *const Definitions,
+) error{OutOfMemory}![]Node.Section {
+    const read: Read = switch (content) {
+        .paragraph => paragraph: {
+            var joined: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+            var starts: std.ArrayList(usize) = .empty;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const trimmed = std.mem.trimStart(u8, line, " \t");
+                if (starts.items.len > 0) joined.appendAssumeCapacity('\n');
+                joined.appendSliceAssumeCapacity(trimmed);
+                try starts.append(arena, @intFromPtr(trimmed.ptr) - @intFromPtr(text.ptr));
+            }
+            break :paragraph try paragraphText(arena, joined.items, starts.items, 0) orelse return &.{};
+        },
+        .cell => cell: {
+            const trimmed = std.mem.trim(u8, text, " \t");
+            break :cell try cellText(arena, trimmed, @intFromPtr(trimmed.ptr) - @intFromPtr(text.ptr));
+        },
+    };
+    return Inlines.parse(arena, read.text, read.segments, .{ .definitions = definitions, .options = options });
+}
+
+/// A text to read the inlines of, and where its bytes are in the text read.
+const Read = struct { text: []const u8, segments: []const Inlines.Segment };
+
+/// What is left of a paragraph's `content` from `from` on, without the whitespace around it; null
+/// where nothing is. `content` is its lines, without the spaces and tabs that start them, joined by
+/// line feeds, and `starts` say where each of them is in the text read.
+fn paragraphText(
+    arena: std.mem.Allocator,
+    content: []const u8,
+    starts: []const usize,
+    from: usize,
+) error{OutOfMemory}!?Read {
+    const body = std.mem.trim(u8, content[@min(from, content.len)..], " \t\n");
+    if (body.len == 0) return null;
+    const body_at = @intFromPtr(body.ptr) - @intFromPtr(content.ptr);
+    var segments: std.ArrayList(Inlines.Segment) = .empty;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var content_at: usize = 0;
+    for (starts) |source| {
+        const line = lines.next().?;
+        if (content_at + line.len >= body_at) {
+            if (segments.items.len == 0) {
+                try segments.append(arena, .{ .at = 0, .source = source + (body_at -| content_at) });
+            } else try segments.append(arena, .{ .at = content_at - body_at, .source = source });
+        }
+        content_at += line.len + 1;
+    }
+    return .{ .text = body, .segments = segments.items };
+}
+
+/// A table's cell, each `\|` in it a pipe, whose text starts at `source` in the text read.
+fn cellText(arena: std.mem.Allocator, text: []const u8, source: usize) error{OutOfMemory}!Read {
+    if (std.mem.find(u8, text, "\\|") == null) {
+        return .{ .text = text, .segments = try arena.dupe(Inlines.Segment, &.{.{ .at = 0, .source = source }}) };
+    }
+    var unpiped: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var segments: std.ArrayList(Inlines.Segment) = .empty;
+    var pieces = std.mem.splitSequence(u8, text, "\\|");
+    var at: usize = 0;
+    var first = true;
+    while (pieces.next()) |piece| : (first = false) {
+        // Before each piece but the first, a pipe, where the pipe after its backslash was.
+        const pipe = @intFromBool(!first);
+        try segments.append(arena, .{ .at = unpiped.items.len, .source = source + at - pipe });
+        if (!first) unpiped.appendAssumeCapacity('|');
+        unpiped.appendSliceAssumeCapacity(piece);
+        at += piece.len + 2;
+    }
+    return .{ .text = unpiped.items, .segments = segments.items };
+}
+
 /// Makes nodes of the blocks `Blocks.parse` read.
 const Builder = struct {
     arena: std.mem.Allocator,
@@ -280,7 +387,7 @@ const Builder = struct {
 
     /// The sections of `text`, a slice of the text of `line`.
     fn lineInlines(b: *Builder, text: []const u8, line: Blocks.Line) error{OutOfMemory}![]Node.Section {
-        return b.inlines(text, &.{.{ .at = 0, .source = b.offsetOf(text, line) }});
+        return b.inlines(.{ .text = text, .segments = &.{.{ .at = 0, .source = b.offsetOf(text, line) }} });
     }
 
     fn create(b: *Builder, value: Node, start: usize, end: usize) error{OutOfMemory}!*Node {
@@ -351,9 +458,10 @@ const Builder = struct {
         return out;
     }
 
-    /// The sections of `text`, whose bytes `segments` say where in the buffer they are.
-    fn inlines(b: *Builder, text: []const u8, segments: []const Inlines.Segment) error{OutOfMemory}![]Node.Section {
-        return Inlines.parse(b.arena, text, segments, .{ .definitions = &b.definitions, .options = b.options });
+    /// The sections of a text, whose bytes its segments say where in the buffer they are.
+    fn inlines(b: *Builder, read: Read) error{OutOfMemory}![]Node.Section {
+        const context: Inlines.Context = .{ .definitions = &b.definitions, .options = b.options };
+        return Inlines.parse(b.arena, read.text, read.segments, context);
     }
 
     /// The nodes of a paragraph, or of a setext heading: the link reference definitions it starts
@@ -378,24 +486,13 @@ const Builder = struct {
             at += definition.end + 1;
         };
         if (line == held.len) return;
-        const body = std.mem.trim(u8, text[@min(at, text.len)..], " \t\n");
-        if (body.len == 0) return;
-        const start = if (line == 0) block.start else held[line].start;
-        // Where each line's text is in the content, and in the buffer, from the body's start on.
-        const body_at = @intFromPtr(body.ptr) - @intFromPtr(text.ptr);
-        var segments: std.ArrayList(Inlines.Segment) = .empty;
-        var content_at: usize = 0;
-        for (held) |held_line| {
-            const trimmed = std.mem.trimStart(u8, held_line.text, " \t");
-            const source = b.offsetOf(trimmed, held_line);
-            if (content_at + trimmed.len >= body_at) {
-                if (segments.items.len == 0) {
-                    try segments.append(b.arena, .{ .at = 0, .source = source + (body_at -| content_at) });
-                } else try segments.append(b.arena, .{ .at = content_at - body_at, .source = source });
-            }
-            content_at += trimmed.len + 1;
+        const starts = try b.arena.alloc(usize, held.len);
+        for (held, starts) |held_line, *source| {
+            source.* = b.offsetOf(std.mem.trimStart(u8, held_line.text, " \t"), held_line);
         }
-        const sections = try b.inlines(body, segments.items);
+        const body = try paragraphText(b.arena, text, starts, at) orelse return;
+        const start = if (line == 0) block.start else held[line].start;
+        const sections = try b.inlines(body);
         const node: Node = if (block.kind == .heading) .{ .heading = .{
             .id = null,
             .level = block.level,
@@ -483,22 +580,7 @@ const Builder = struct {
 
     /// A table's cell, a slice of the text of `row`, each `\|` in it a pipe.
     fn cell(b: *Builder, text: []const u8, row: Blocks.Line) error{OutOfMemory}![]Node.Section {
-        if (std.mem.find(u8, text, "\\|") == null) return b.lineInlines(text, row);
-        var unpiped: std.ArrayList(u8) = try .initCapacity(b.arena, text.len);
-        var segments: std.ArrayList(Inlines.Segment) = .empty;
-        const source = b.offsetOf(text, row);
-        var pieces = std.mem.splitSequence(u8, text, "\\|");
-        var at: usize = 0;
-        var first = true;
-        while (pieces.next()) |piece| : (first = false) {
-            // Before each piece but the first, a pipe, where the pipe after its backslash was.
-            const pipe = @intFromBool(!first);
-            try segments.append(b.arena, .{ .at = unpiped.items.len, .source = source + at - pipe });
-            if (!first) unpiped.appendAssumeCapacity('|');
-            unpiped.appendSliceAssumeCapacity(piece);
-            at += piece.len + 2;
-        }
-        return b.inlines(unpiped.items, segments.items);
+        return b.inlines(try cellText(b.arena, text, b.offsetOf(text, row)));
     }
 };
 
@@ -2263,6 +2345,63 @@ test "the inlines of a table's cells" {
         .{ "| a<br>b | `c<BR/>` |\n|---|---|", "table -,-\n  | a<h><br></h>b | <c>c<BR/></c> |\n" },
         .{ "| [a](<br>) |\n| - |", "table -\n  | <a br>a</a> |\n" },
     });
+}
+
+/// Reads each case's text alone as `content`, against a definition of `[r]`, and compares its
+/// sections, as `writeRuns` writes them, after the text.
+fn expectInlines(content: Content, cases: []const Case) !void {
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var definitions: Definitions = .empty;
+        try definitions.put(a, "r", .{ .url = "/u", .title = "" });
+        const text, const expected = case;
+        const options: Options = .{ .highlight_extension = false, .emoji_shortcodes = false };
+        const sections = try parseInlines(a, text, content, options, &definitions);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try out.writer.print("read: {s}\n", .{text});
+        const head = out.written().len;
+        try writeRuns(a, &out.writer, sections);
+        const want = try std.mem.concat(a, u8, &.{ out.written()[0..head], expected });
+        try std.testing.expectEqualStrings(want, out.written());
+    }
+}
+
+/// Checks that the sources of the sections of `text` read alone as `content` are `expected`.
+fn expectInlineSources(text: []const u8, content: Content, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const sections = try parseInlines(arena.allocator(), text, content, .{}, &.empty);
+    const sources = sourcesOf(sections);
+    try std.testing.expectEqual(expected.len, sources.len);
+    for (expected, sources) |want, source| try std.testing.expectEqualStrings(want, text[source.start..source.end]);
+}
+
+test "inlines are read alone as the content of a paragraph or a table's cell" {
+    try expectInlines(.paragraph, &.{
+        .{ "  a *b*\n   c  ", "a <i>b</i> c" },
+        .{ "a  \nb\\\nc", "a\nb\nc" },
+        .{ "[x][r] and [y][s]", "<a /u>x</a> and [y][s]" },
+        .{ "# a\n- b", "# a - b" },
+        .{ "&amp; \\* <https://a.example>", "& * <a https://a.example>https://a.example</a>" },
+        .{ " \n\t", "" },
+    });
+    try expectInlines(.cell, &.{
+        .{ " f\\|oo ", "f|oo" },
+        .{ "b `\\|` az", "b <c>|</c> az" },
+        .{ "a<br>b", "a<h><br></h>b" },
+    });
+    try expectInlineSources("  a *b*\n c", .paragraph, &.{ "a ", "*b*", "\n", "c" });
+    try expectInlineSources(" x \\| `y` ", .cell, &.{ "x \\| ", "`y`" });
+}
+
+test "an autolink is read where it starts" {
+    try std.testing.expectEqual(Autolink{ .end = 19, .email = false }, autolinkEnd("<https://a.example>", 0).?);
+    try std.testing.expectEqual(Autolink{ .end = 16, .email = true }, autolinkEnd("a <me@a.example>", 2).?);
+    try std.testing.expectEqual(null, autolinkEnd("<a b:c d>", 0));
+    try std.testing.expectEqual(null, autolinkEnd("<me@-a.example>", 0));
+    try std.testing.expectEqual(null, autolinkEnd("x<https://a.example>", 0));
 }
 
 test "markdownz's own inlines are behind its options" {

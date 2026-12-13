@@ -6,6 +6,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tables = @import("tables.zig");
 
+/// What a character is to a delimiter run of emphasis beside it: CommonMark's Unicode whitespace,
+/// its Unicode punctuation, or any other character.
 pub const Class = enum { whitespace, punctuation, other };
 
 /// The class of the character before `at` in `text`; the start of the text is whitespace.
@@ -13,7 +15,7 @@ pub fn before(text: []const u8, at: usize) Class {
     if (at == 0) return .whitespace;
     var start = at - 1;
     while (start > 0 and at - start < 4 and text[start] & 0xC0 == 0x80) start -= 1;
-    return classOf(text[start..at]);
+    return classOfSequence(text[start..at]);
 }
 
 /// The class of the character at `at` in `text`; the end of the text is whitespace.
@@ -21,12 +23,17 @@ pub fn after(text: []const u8, at: usize) Class {
     if (at >= text.len) return .whitespace;
     const len = std.unicode.utf8ByteSequenceLength(text[at]) catch return .other;
     if (at + len > text.len) return .other;
-    return classOf(text[at .. at + len]);
+    return classOfSequence(text[at .. at + len]);
 }
 
 /// The class of the character `bytes`, one UTF-8 sequence; bytes that are none are other.
-fn classOf(bytes: []const u8) Class {
+fn classOfSequence(bytes: []const u8) Class {
     const cp = std.unicode.utf8Decode(bytes) catch return .other;
+    return classOf(cp);
+}
+
+/// The class of the character `cp`.
+pub fn classOf(cp: u21) Class {
     if (isWhitespace(cp)) return .whitespace;
     if (isPunctuation(cp)) return .punctuation;
     return .other;
@@ -61,12 +68,14 @@ fn inRanges(ranges: []const [2]u21, cp: u21) bool {
     return false;
 }
 
+/// A reference to a character `reference` read: how many bytes it takes, `&` to `;`, and the
+/// characters it stands for.
+pub const Reference = struct { len: usize, text: []const u8 };
+
 /// A reference to a character at the start of `text`, `&` first, as CommonMark decodes it: an
 /// entity of HTML's by its name, or a number, decimal or hexadecimal, of a character, where 0, a
 /// surrogate and what is beyond Unicode are U+FFFD. Its length, and its text, which may be in
 /// `buf`. Null where `text` starts none.
-pub const Reference = struct { len: usize, text: []const u8 };
-
 pub fn reference(text: []const u8, buf: *[4]u8) ?Reference {
     if (text.len < 3 or text[0] != '&') return null;
     if (text[1] == '#') {
@@ -177,6 +186,9 @@ test "classes" {
     try std.testing.expectEqual(Class.other, after("\u{0E01}", 0));
     try std.testing.expectEqual(Class.punctuation, before("a!", 2));
     try std.testing.expectEqual(Class.whitespace, before("a", 0));
+    try std.testing.expectEqual(Class.whitespace, classOf(0xA0));
+    try std.testing.expectEqual(Class.punctuation, classOf('+'));
+    try std.testing.expectEqual(Class.other, classOf('7'));
 }
 
 test "references" {

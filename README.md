@@ -62,6 +62,12 @@ const nodes = try markdown.parse(arena.allocator(), source, .{});
 
 The returned AST and its slices remain valid while both the supplied allocator and source buffer are alive. An arena allocator is recommended for complete documents.
 
+The parts of the reading are exported as well:
+
+- `markdown.parseInlines(arena, text, .paragraph, options, &definitions)` reads a text alone as the inlines of a paragraph's or a heading's content (`.cell` for a table's cell's), against the link reference definitions given (`&.empty` for none); `markdown.sourcesOf` says where each section is in the text.
+- `markdown.Characters` holds the classes of characters emphasis is read by (`before`, `after`, `classOf`), the reading and decoding of a reference to a character (`reference`, `entity`, `unescape`) and the normalizing of a link label (`normalizeLabel`).
+- `markdown.autolinkEnd(text, i)` reads the autolink `<…>` that starts at `i`: where it ends and whether it is an email address.
+
 Parser options:
 
 ```zig
